@@ -12,7 +12,7 @@
   // =========================================================================
   // 1. CONFIGURATION (OPTIONAL: PASTE YOUR APPS SCRIPT URL INSIDE QUOTES)
   // =========================================================================
-  const DEFAULT_APPS_SCRIPT_URL = "";
+  const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyP7Bqa77l4kRZPr34JDgUVRX25mwDW67pSTG3CVt_CP4p1N5UKr8bFxOImh7cRIdED/exec";
 
   // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
@@ -137,67 +137,150 @@
     setInterval(tick, 1000);
   }
 
+ // =========================================================================
+  // 4. COMPLETE MARATHI + HINDI + ENGLISH SPOKEN NUMBER PARSER
   // =========================================================================
-  // 4. MULTILINGUAL NUMBER PARSER (ENGLISH + MARATHI + HINDI MIXED)
-  // =========================================================================
-  const UNITS = {
-    zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
-    six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
-    eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
-    sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
-    "शून्य": 0, shunya: 0,
-    "एक": 1, ek: 1,
-    "दो": 2, "दोन": 2, do: 2, don: 2,
-    "तीन": 3, teen: 3,
-    "चार": 4, char: 4, chaar: 4,
-    "पांच": 5, "पाँच": 5, panch: 5, paanch: 5,
-    "छह": 6, "सहा": 6, chhah: 6, che: 6, saha: 6,
-    "सात": 7, saat: 7, sat: 7,
-    "आठ": 8, aath: 8, ath: 8,
-    "नौ": 9, "नऊ": 9, nau: 9,
-    "दस": 10, "दहा": 10, das: 10, daha: 10,
-    "ग्यारह": 11, "अकरा": 11, gyarah: 11, akra: 11,
-    "बारह": 12, "बारा": 12, barah: 12, bara: 12,
-    "तेरह": 13, "तेरा": 13, terah: 13, tera: 13,
-    "चौदह": 14, "चौदा": 14, chaudah: 14, chauda: 14,
-    "पंद्रह": 15, "पंधरा": 15, pandrah: 15, pandhra: 15,
-    "सोलह": 16, "सोळा": 16, solah: 16, sola: 16,
-    "सत्रह": 17, "सतरा": 17, satrah: 17, satra: 17,
-    "अठारह": 18, "अठरा": 18, atharah: 18, athra: 18,
-    "उन्नीस": 19, "एकोणीस": 19, unnis: 19, ekonis: 19
+  const NUMBER_WORDS = {
+    // 0 - 19 (English, Hindi, Marathi + Roman phonetic variants)
+    zero: 0, "शून्य": 0, shunya: 0,
+    one: 1, "एक": 1, ek: 1,
+    two: 2, "दोन": 2, "दो": 2, don: 2, do: 2,
+    three: 3, "तीन": 3, teen: 3, tin: 3,
+    four: 4, "चार": 4, char: 4, chaar: 4,
+    five: 5, "पाच": 5, "पांच": 5, "पाँच": 5, pach: 5, panch: 5, paanch: 5,
+    six: 6, "सहा": 6, "छह": 6, saha: 6, sahaa: 6, chhah: 6, che: 6,
+    seven: 7, "सात": 7, sat: 7, saat: 7,
+    eight: 8, "आठ": 8, ath: 8, aath: 8, aat: 8,
+    nine: 9, "नऊ": 9, "नौ": 9, nau: 9, nou: 9,
+    ten: 10, "दहा": 10, "दस": 10, daha: 10, das: 10,
+    eleven: 11, "अकरा": 11, "ग्यारह": 11, akra: 11, akara: 11, gyarah: 11,
+    twelve: 12, "बारा": 12, "बारह": 12, bara: 12, barah: 12,
+    thirteen: 13, "तेरा": 13, "तेरह": 13, tera: 13, terah: 13,
+    fourteen: 14, "चौदा": 14, "चौदह": 14, chauda: 14, chaudah: 14,
+    fifteen: 15, "पंधरा": 15, "पंद्रह": 15, pandhra: 15, pandrah: 15,
+    sixteen: 16, "सोळा": 16, "सोलह": 16, sola: 16, solah: 16,
+    seventeen: 17, "सतरा": 17, "सत्रह": 17, satra: 17, satrah: 17,
+    eighteen: 18, "अठरा": 18, "अठारह": 18, athra: 18, atharah: 18,
+    nineteen: 19, "एकोणीस": 19, "उन्नीस": 19, ekonis: 19, ekoonis: 19, unnis: 19,
+
+    // 20 - 99 Marathi & Hindi exact/compound numbers
+    twenty: 20, "वीस": 20, "बीस": 20, vis: 20, vees: 20, bees: 20,
+    "एकवीस": 21, ekvis: 21,
+    "बावीस": 22, bavis: 22,
+    "तेवीस": 23, tevis: 23,
+    "चोवीस": 24, chovis: 24,
+    "पंचवीस": 25, "पच्चीस": 25, panchavis: 25, pachis: 25, panavis: 25,
+    "सव्वीस": 26, savvis: 26,
+    "सत्तावीस": 27, sattavis: 27,
+    "अठ्ठावीस": 28, atthavis: 28,
+    "एकोणतीस": 29, ekontis: 29,
+
+    thirty: 30, "तीस": 30, tis: 30, tees: 30,
+    "एकतीस": 31, ektis: 31,
+    "बत्तीस": 32, battis: 32,
+    "तेत्तीस": 33, tettis: 33,
+    "चौतीस": 34, chautis: 34,
+    "पस्तीस": 35, "पैंतीस": 35, pastis: 35, paintis: 35,
+    "छत्तीस": 36, chhattis: 36,
+    "सदतीस": 37, sadtis: 37,
+    "अडतीस": 38, adtis: 38,
+    "एकोणचाळीस": 39, ekonchalis: 39,
+
+    forty: 40, fourty: 40, "चाळीस": 40, "चालीस": 40, chalis: 40, chaalis: 40,
+    "एक्केचाळीस": 41, eakechalis: 41,
+    "बेचाळीस": 42, bechalis: 42,
+    "त्रेचाळीस": 43, trechalis: 43,
+    "चव्वेचाळीस": 44, chavvechalis: 44,
+    "पंचेचाळीस": 45, "पैंतालीस": 45, panchechalis: 45, paintalis: 45,
+    "सेहेचाळीस": 46, "शेहेचाळीस": 46, shehechalis: 46,
+    "सत्तेचाळीस": 47, sattechalis: 47,
+    "अठ्ठेचाळीस": 48, aththechalis: 48,
+    "एकोणपन्नास": 49, ekonpannas: 49,
+
+    fifty: 50, "पन्नास": 50, "पचास": 50, pannas: 50, panchas: 50, pachas: 50,
+    "एक्कावन्न": 51, ekkavanna: 51,
+    "बावन्न": 52, bavanna: 52,
+    "त्रेपन्न": 53, trepanna: 53,
+    "चोपन्न": 54, chopanna: 54,
+    "पंचावन्न": 55, panchavanna: 55,
+    "छप्पन्न": 56, chhappanna: 56,
+    "सत्तावन्न": 57, sattavanna: 57,
+    "अठ्ठावन्न": 58, aththavanna: 58,
+    "एकोणसाठ": 59, ekonsath: 59,
+
+    sixty: 60, "साठ": 60, sath: 60, saath: 60,
+    "एकसष्ट": 61, eksasht: 61,
+    "बासष्ट": 62, basasht: 62,
+    "त्रेसष्ट": 63, tresasht: 63,
+    "चौसष्ट": 64, chausasht: 64,
+    "पासष्ट": 65, pasasht: 65,
+    "सहासष्ट": 66, sahasasht: 66,
+    "सदुसष्ट": 67, sadusasht: 67,
+    "अडुसष्ट": 68, adusasht: 68,
+    "एकोणसत्तर": 69, ekonsattar: 69,
+
+    seventy: 70, "सत्तर": 70, sattar: 70, satar: 70,
+    "एक्काहत्तर": 71, ekkahattar: 71,
+    "बहात्तर": 72, bahattar: 72,
+    "त्र्याहत्तर": 73, tryahattar: 73,
+    "चौर्‍याहत्तर": 74, "चोप्याहत्तर": 74, chauryahattar: 74,
+    "पंच्याहत्तर": 75, panchyahattar: 75,
+    "शहात्तर": 76, shahattar: 76,
+    "सत्त्याहत्तर": 77, sattyahattar: 77,
+    "अठ्ठ्याहत्तर": 78, aththyahattar: 78,
+    "एकोणऐंशी": 79, ekonainshi: 79,
+
+    eighty: 80, "ऐंशी": 80, "अस्सी": 80, ainshi: 80, aishi: 80, assi: 80,
+    "एक्याऐंशी": 81, ekyaainshi: 81,
+    "ब्याऐंशी": 82, byaainshi: 82,
+    "त्र्याऐंशी": 83, tryaainshi: 83,
+    "चौऱ्याऐंशी": 84, chauryaainshi: 84,
+    "पंच्याऐंशी": 85, panchyaainshi: 85,
+    "शहाऐंशी": 86, shahaainshi: 86,
+    "सत्त्याऐंशी": 87, sattyaainshi: 87,
+    "अठ्ठ्याऐंशी": 88, aththyaainshi: 88,
+    "एकोणनव्वद": 89, ekonnavvad: 89,
+
+    ninety: 90, "नव्वद": 90, "नब्बे": 90, navvad: 90, navad: 90, nabbe: 90,
+    "एक्याण्णव": 91, ekyaannav: 91,
+    "ब्याण्णव": 92, byaannav: 92,
+    "त्र्याण्णव": 93, tryaannav: 93,
+    "चौऱ्याण्णव": 94, chauryaannav: 94,
+    "पंच्याण्णव": 95, panchyaannav: 95,
+    "शहाण्णव": 96, shahaannav: 96,
+    "सत्त्याण्णव": 97, sattyaannav: 97,
+    "अठ्ठ्याण्णव": 98, aththyaannav: 98,
+    "नव्याण्णव": 99, navyaannav: 99
   };
 
-  const TENS = {
-    twenty: 20, thirty: 30, forty: 40, fourty: 40, fifty: 50,
-    sixty: 60, seventy: 70, eighty: 80, ninety: 90,
-    "बीस": 20, "वीस": 20, bees: 20, vees: 20,
-    "पच्चीस": 25, "पंचवीस": 25, pachis: 25,
-    "तीस": 30, tees: 30,
-    "पैंतीस": 35, "पस्तीस": 35, paintis: 35, pastis: 35,
-    "चालीस": 40, "चाळीस": 40, chalis: 40,
-    "पैंतालीस": 45, "पंचेचाळीस": 45, paintalis: 45,
-    "पचास": 50, "पन्नास": 50, pachas: 50, pannas: 50,
-    "साठ": 60, saath: 60, sath: 60,
-    "सत्तर": 70, sattar: 70,
-    "अस्सी": 80, "ऐंशी": 80, assi: 80, ainshi: 80,
-    "नब्बे": 90, "नव्वद": 90, nabbe: 90, navvad: 90
+  // Fixed hundreds prefixes in Marathi/Hindi (e.g., "एकशे वीस" = 100 + 20 = 120)
+  const FIXED_HUNDREDS = {
+    "एकशे": 100, ekashe: 100,
+    "दोनशे": 200, donashe: 200,
+    "तीनशे": 300, tinshe: 300, teenshe: 300,
+    "चारशे": 400, charshe: 400, chaarshe: 400,
+    "पाचशे": 500, "पाचसे": 500, "पाँचशे": 500, panchashe: 500, pachshe: 500,
+    "सहाशे": 600, sahashe: 600,
+    "सातशे": 700, satshe: 700, saatshe: 700,
+    "आठशे": 800, athshes: 800, athsae: 800, aathshe: 800,
+    "नऊशे": 900, naushe: 900
   };
 
-  const SCALES = {
-    hundred: 100, "सौ": 100, "शे": 100, "शंभर": 100, sau: 100, she: 100,
-    thousand: 1000, "हजार": 1000, "हज़ार": 1000, hajar: 1000, hazaar: 1000
-  };
+  const HUNDRED_TOKENS = new Set(["hundred", "शंभर", "सौ", "शे", "sau", "she", "shambhar"]);
+  const THOUSAND_TOKENS = new Set(["thousand", "हजार", "हज़ार", "hajar", "hazaar"]);
 
   function normalizeDevanagariDigits(str) {
     const devDigits = "०१२३४५६७८९";
     return str.replace(/[०-९]/g, (d) => String(devDigits.indexOf(d)));
   }
 
-  function parseSingleNumberWord(word) {
-    if (Object.prototype.hasOwnProperty.call(UNITS, word)) return UNITS[word];
-    if (Object.prototype.hasOwnProperty.call(TENS, word)) return TENS[word];
-    if (Object.prototype.hasOwnProperty.call(SCALES, word)) return SCALES[word];
-    return null;
+  function isNumberToken(token) {
+    return (
+      Object.prototype.hasOwnProperty.call(NUMBER_WORDS, token) ||
+      Object.prototype.hasOwnProperty.call(FIXED_HUNDREDS, token) ||
+      HUNDRED_TOKENS.has(token) ||
+      THOUSAND_TOKENS.has(token)
+    );
   }
 
   function normalizeSpokenNumbers(text) {
@@ -207,7 +290,7 @@
     let i = 0;
 
     while (i < tokens.length) {
-      if (parseSingleNumberWord(tokens[i]) === null) {
+      if (!isNumberToken(tokens[i])) {
         output.push(tokens[i]);
         i++;
         continue;
@@ -220,10 +303,11 @@
 
       while (i + consumed < tokens.length) {
         const w = tokens[i + consumed];
+
         if (w === "and" || w === "और" || w === "आणि") {
           if (
             i + consumed + 1 < tokens.length &&
-            parseSingleNumberWord(tokens[i + consumed + 1]) !== null
+            isNumberToken(tokens[i + consumed + 1])
           ) {
             consumed++;
             continue;
@@ -231,28 +315,29 @@
           break;
         }
 
-        const val = parseSingleNumberWord(w);
-        if (val === null) break;
+        if (!isNumberToken(w)) break;
 
-        if (val === 100) {
+        if (Object.prototype.hasOwnProperty.call(FIXED_HUNDREDS, w)) {
+          current += FIXED_HUNDREDS[w];
+          lastWasUnitBelowTen = false;
+        } else if (HUNDRED_TOKENS.has(w)) {
           current = (current === 0 ? 1 : current) * 100;
           lastWasUnitBelowTen = false;
-        } else if (val === 1000) {
+        } else if (THOUSAND_TOKENS.has(w)) {
           total += (current === 0 ? 1 : current) * 1000;
           current = 0;
           lastWasUnitBelowTen = false;
-        } else if (val >= 20 && val < 100) {
-          // Handles "one twenty" -> 120 or "two fifty" -> 250
-          if (lastWasUnitBelowTen && current >= 1 && current <= 9) {
+        } else {
+          const val = NUMBER_WORDS[w];
+          if (val >= 20 && lastWasUnitBelowTen && current >= 1 && current <= 9) {
+            // Handles "one twenty" -> 120 or "two fifty" -> 250
             current = current * 100 + val;
           } else {
             current += val;
           }
-          lastWasUnitBelowTen = false;
-        } else {
-          current += val;
           lastWasUnitBelowTen = val >= 1 && val <= 9;
         }
+
         consumed++;
       }
 
@@ -262,7 +347,6 @@
 
     return output.join(" ");
   }
-
   // =========================================================================
   // 5. SMART SPEECH EXTRACTION ENGINE
   // =========================================================================
