@@ -12,7 +12,7 @@
   // =========================================================================
   // 1. CONFIGURATION (OPTIONAL: HARDCODE YOUR APPS SCRIPT URL HERE)
   // =========================================================================
-  const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbwh8zJXGOm2H-lS1waxcOCIl0F9CCLvfEFsH77pvu8KG8Sw6gUgiQ3Q0yhIhE_Sb9UbHQ/exec"; // Paste your https://script.google.com/macros/s/.../exec URL here
+  const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyP7Bqa77l4kRZPr34JDgUVRX25mwDW67pSTG3CVt_CP4p1N5UKr8bFxOImh7cRIdED/exec"; // Paste your https://script.google.com/macros/s/.../exec URL here
 
   // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
