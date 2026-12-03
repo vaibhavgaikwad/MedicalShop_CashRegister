@@ -1,0 +1,272 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
+  <meta name="theme-color" content="#0284c7" />
+  <title>MedVoice POS — Mobile Cloud Cash Register</title>
+  <link rel="stylesheet" href="style.css" />
+  <!-- SheetJS for Excel (.xlsx) Export -->
+  <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+</head>
+<body>
+  <div class="app-container">
+    <!-- TOP HEADER BAR -->
+    <header class="top-bar">
+      <div class="brand">
+        <div class="logo-icon">✚</div>
+        <div>
+          <h1>MedVoice Cash Register</h1>
+          <span class="subtitle">Google Drive Sheet Cloud POS</span>
+        </div>
+      </div>
+
+      <div class="datetime-box">
+        <div id="current-date" class="date-display">-- --- ----</div>
+        <div id="current-time" class="time-display">--:--:-- --</div>
+      </div>
+
+      <div class="header-actions">
+        <button id="sheet-config-btn" class="btn btn-outline" type="button">
+          <span id="cloud-dot" class="status-dot offline"></span>
+          <span id="cloud-status">Connect Drive Sheet</span>
+        </button>
+        <button id="refresh-btn" class="btn btn-icon" type="button" title="Sync from Google Sheet" aria-label="Sync">
+          🔄
+        </button>
+        <button id="theme-toggle" class="btn btn-icon" type="button" title="Toggle Dark Mode" aria-label="Dark Mode">
+          🌙
+        </button>
+      </div>
+    </header>
+
+    <!-- DAILY SUMMARY DASHBOARD -->
+    <section class="summary-grid" aria-label="Daily Summary">
+      <div class="summary-card">
+        <span class="card-label">Total Transactions</span>
+        <strong id="stat-count" class="card-value">0</strong>
+      </div>
+      <div class="summary-card sales">
+        <span class="card-label">Total Sales</span>
+        <strong id="stat-sales" class="card-value">₹0</strong>
+      </div>
+      <div class="summary-card received">
+        <span class="card-label">Total Cash Received</span>
+        <strong id="stat-received" class="card-value">₹0</strong>
+      </div>
+      <div class="summary-card change">
+        <span class="card-label">Total Change Returned</span>
+        <strong id="stat-change" class="card-value">₹0</strong>
+      </div>
+    </section>
+
+    <!-- MAIN WORKSPACE: VOICE & TRANSACTION ENTRY -->
+    <main class="workspace-grid">
+      <!-- LEFT: VOICE CAPTURE PANEL -->
+      <section class="panel voice-panel">
+        <div class="panel-header">
+          <h2>Voice Command</h2>
+          <div class="lang-selector-wrap">
+            <label for="voice-lang">Language:</label>
+            <select id="voice-lang" class="select-input">
+              <option value="en-IN">English / Hinglish</option>
+              <option value="hi-IN">हिन्दी (Hindi)</option>
+              <option value="mr-IN">मराठी (Marathi)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="mic-area">
+          <button id="mic-btn" class="mic-button" type="button">
+            <span class="mic-icon">🎤</span>
+            <span id="mic-label">Start Recording</span>
+          </button>
+          <p id="mic-hint" class="mic-hint">
+            Speak: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>
+          </p>
+        </div>
+
+        <div class="transcript-box">
+          <div class="transcript-header">
+            <span>Recognized Speech Transcript</span>
+            <button id="reparse-btn" class="btn-link" type="button">Extract Values</button>
+          </div>
+          <textarea
+            id="transcript-input"
+            rows="3"
+            enterkeyhint="done"
+            placeholder="Spoken text appears here (or tap here & use your phone keyboard mic)..."
+          ></textarea>
+        </div>
+
+        <!-- VALIDATION / STATUS BANNER -->
+        <div id="alert-banner" class="alert hidden" role="alert"></div>
+      </section>
+
+      <!-- RIGHT: TRANSACTION ENTRY CARD -->
+      <section class="panel entry-panel">
+        <div class="panel-header">
+          <h2 id="entry-card-title">Transaction Entry</h2>
+          <span class="cloud-badge" id="sync-indicator">☁️ Direct Google Sheet Mode</span>
+        </div>
+
+        <form id="transaction-form" class="entry-form" novalidate>
+          <input type="hidden" id="edit-id" value="" />
+
+          <div class="form-group">
+            <label for="field-product">Product Name</label>
+            <input
+              type="text"
+              id="field-product"
+              placeholder="e.g., Paracetamol 500"
+              autocomplete="off"
+              required
+            />
+          </div>
+
+          <div class="form-row">
+            <div class="form-group">
+              <label for="field-bill">Bill Amount (₹)</label>
+              <input
+                type="number"
+                id="field-bill"
+                inputmode="decimal"
+                min="0"
+                step="0.01"
+                placeholder="0"
+                required
+              />
+            </div>
+
+            <div class="form-group">
+              <label for="field-received">Received Amount (₹)</label>
+              <input
+                type="number"
+                id="field-received"
+                inputmode="decimal"
+                min="0"
+                step="0.01"
+                placeholder="0"
+                required
+              />
+            </div>
+
+            <div class="form-group">
+              <label for="field-change">Change (₹)</label>
+              <input
+                type="number"
+                id="field-change"
+                readonly
+                placeholder="0"
+              />
+            </div>
+          </div>
+
+          <div class="form-actions">
+            <button type="submit" id="save-btn" class="btn btn-primary">
+              💾 Save Transaction
+            </button>
+            <button type="button" id="clear-form-btn" class="btn btn-secondary">
+              ✖ Clear
+            </button>
+          </div>
+        </form>
+      </section>
+    </main>
+
+    <!-- TRANSACTION LEDGER & CONTROLS -->
+    <section class="panel ledger-panel">
+      <div class="ledger-toolbar">
+        <div class="toolbar-left">
+          <h2>Google Sheet Ledger</h2>
+          <span id="running-total-pill" class="running-pill">Running Total: ₹0</span>
+        </div>
+
+        <div class="toolbar-controls">
+          <input
+            type="search"
+            id="search-input"
+            class="control-input"
+            placeholder="🔍 Search product..."
+            aria-label="Search product"
+          />
+          <input
+            type="date"
+            id="date-filter"
+            class="control-input"
+            aria-label="Filter by date"
+          />
+          <button id="today-btn" class="btn btn-outline" type="button">Today</button>
+          <button id="export-excel-btn" class="btn btn-success" type="button">
+            📥 Export Today's Data
+          </button>
+          <button id="clear-all-btn" class="btn btn-danger" type="button">
+            🗑️ Clear All
+          </button>
+        </div>
+      </div>
+
+      <div class="table-wrapper">
+        <table class="tx-table">
+          <thead>
+            <tr>
+              <th>Date</th>
+              <th>Time</th>
+              <th>Product</th>
+              <th class="num">Bill Amount</th>
+              <th class="num">Received Amount</th>
+              <th class="num">Change</th>
+              <th class="actions-col">Actions</th>
+            </tr>
+          </thead>
+          <tbody id="tx-tbody"></tbody>
+        </table>
+        <div id="empty-state" class="empty-state">
+          Connect your Google Drive Sheet URL or add a transaction to begin.
+        </div>
+      </div>
+    </section>
+  </div>
+
+  <!-- CLEAR ALL DATA CONFIRMATION MODAL -->
+  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>⚠️ Clear All Google Sheet Rows?</h3>
+      <p>
+        This will permanently delete all transaction rows from your connected Google Sheet in Google Drive. Export your Excel backup first if needed.
+      </p>
+      <div class="modal-actions">
+        <button id="cancel-clear-btn" class="btn btn-secondary" type="button">Cancel</button>
+        <button id="confirm-clear-btn" class="btn btn-danger" type="button">Yes, Delete All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GOOGLE DRIVE SHEET CONNECTION MODAL -->
+  <div id="sheet-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
+    <div class="modal-card">
+      <h3>☁️ Connect Google Drive Sheet</h3>
+      <p class="modal-desc">
+        Paste your deployed <strong>Google Apps Script Web App URL</strong>. Zero data is stored in browser localStorage—all transactions live directly in your Google Sheet.
+      </p>
+      <div class="form-group">
+        <label for="script-url-input">Apps Script Web App URL</label>
+        <input
+          type="url"
+          id="script-url-input"
+          placeholder="https://script.google.com/macros/s/.../exec"
+        />
+      </div>
+      <div id="bookmark-tip" class="bookmark-tip hidden">
+        Tip: Bookmark this page after connecting so your Sheet URL stays in the link without using localStorage.
+      </div>
+      <div class="modal-actions">
+        <button id="close-sheet-modal" class="btn btn-secondary" type="button">Close</button>
+        <button id="connect-sheet-btn" class="btn btn-primary" type="button">Connect &amp; Load Sheet</button>
+      </div>
+    </div>
+  </div>
+
+  <script src="script.js"></script>
+</body>
+</html>
