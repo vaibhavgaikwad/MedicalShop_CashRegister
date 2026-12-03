@@ -66,7 +66,14 @@
       <section class="panel voice-panel">
         <div class="panel-header">
           <h2>Voice Command</h2>
-          <span id="detected-lang-badge" class="cloud-badge">Auto-Detect: Ready</span>
+          <div class="lang-selector-wrap">
+            <label for="voice-lang">Language:</label>
+            <select id="voice-lang" class="select-input">
+              <option value="mr-IN">मराठी / Marathi (mr-IN)</option>
+              <option value="hi-IN">हिन्दी / Hindi (hi-IN)</option>
+              <option value="en-IN">English / Hinglish (en-IN)</option>
+            </select>
+          </div>
         </div>
 
         <div class="mic-area">
@@ -75,7 +82,7 @@
             <span id="mic-label">Start Recording</span>
           </button>
           <p id="mic-hint" class="mic-hint">
-            Speak in any language: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>
+            Speak naturally: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>
           </p>
         </div>
 
