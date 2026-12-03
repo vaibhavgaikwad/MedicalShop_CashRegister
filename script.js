@@ -2,14 +2,19 @@
  * MedVoice POS — Universal Mobile Browser Cash Register
  * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
  * - Auto-detects English, Hinglish, Hindi, and Marathi
- * - Continuous recording across silence until Stop is clicked
+ * - Continuous silence-proof recording until user taps Stop
+ * - SheetJS (.xlsx) daily export
  */
 
 (function () {
   "use strict";
 
+  // =========================================================================
+  // 1. CONFIGURATION (OPTIONAL: PASTE YOUR APPS SCRIPT URL INSIDE QUOTES)
+  // =========================================================================
   const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyP7Bqa77l4kRZPr34JDgUVRX25mwDW67pSTG3CVt_CP4p1N5UKr8bFxOImh7cRIdED/exec";
 
+  // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
   let transactions = [];
   let isRecording = false;
@@ -30,6 +35,9 @@
     }
   }
 
+  // =========================================================================
+  // 2. DOM REFERENCES
+  // =========================================================================
   const el = {
     currentDate: document.getElementById("current-date"),
     currentTime: document.getElementById("current-time"),
@@ -83,6 +91,9 @@
     connectSheetBtn: document.getElementById("connect-sheet-btn")
   };
 
+  // =========================================================================
+  // 3. DATE & CLOCK
+  // =========================================================================
   function getTodayISO() {
     const now = new Date();
     const y = now.getFullYear();
@@ -123,6 +134,9 @@
     setInterval(tick, 1000);
   }
 
+  // =========================================================================
+  // 4. AUTOMATIC LANGUAGE DETECTION (ENGLISH / HINGLISH / HINDI / MARATHI)
+  // =========================================================================
   const MARATHI_MARKERS = [
     "झाले", "दिले", "दिला", "ग्राहकाने", "दोन", "सहा", "नऊ", "दहा",
     "अकरा", "बारा", "चौदा", "पंधरा", "सोळा", "सतरा", "अठरा",
@@ -141,7 +155,9 @@
 
   function detectSpokenLanguage(text) {
     const trimmed = (text || "").trim();
-    if (!trimmed) return { label: "Auto-Detect: Ready", locale: "en-IN" };
+    if (!trimmed) {
+      return { label: "Auto-Detect: Ready", locale: "en-IN" };
+    }
 
     const hasDevanagari = /[\u0900-\u097F]/.test(trimmed);
     const lower = trimmed.toLowerCase();
@@ -149,16 +165,28 @@
     if (hasDevanagari) {
       let mrScore = 0;
       let hiScore = 0;
-      MARATHI_MARKERS.forEach((w) => { if (trimmed.includes(w)) mrScore++; });
-      HINDI_MARKERS.forEach((w) => { if (trimmed.includes(w)) hiScore++; });
+      MARATHI_MARKERS.forEach((w) => {
+        if (trimmed.includes(w)) mrScore++;
+      });
+      HINDI_MARKERS.forEach((w) => {
+        if (trimmed.includes(w)) hiScore++;
+      });
 
-      if (mrScore > hiScore) return { label: "Auto-Detected: मराठी (Marathi)", locale: "mr-IN" };
-      if (hiScore > mrScore) return { label: "Auto-Detected: हिन्दी (Hindi)", locale: "hi-IN" };
+      if (mrScore > hiScore) {
+        return { label: "Auto-Detected: मराठी (Marathi)", locale: "mr-IN" };
+      }
+      if (hiScore > mrScore) {
+        return { label: "Auto-Detected: हिन्दी (Hindi)", locale: "hi-IN" };
+      }
       return { label: "Auto-Detected: हिन्दी / मराठी", locale: "hi-IN" };
     }
 
-    const hasHinglish = HINGLISH_MARKERS.some((w) => new RegExp(`\\b${w}\\b`, "i").test(lower));
-    if (hasHinglish) return { label: "Auto-Detected: Hinglish / English", locale: "en-IN" };
+    const hasHinglish = HINGLISH_MARKERS.some((w) =>
+      new RegExp(`\\b${w}\\b`, "i").test(lower)
+    );
+    if (hasHinglish) {
+      return { label: "Auto-Detected: Hinglish / English", locale: "en-IN" };
+    }
 
     return { label: "Auto-Detected: English", locale: "en-IN" };
   }
@@ -171,17 +199,25 @@
     activeSpeechLocale = info.locale;
   }
 
+  // =========================================================================
+  // 5. MULTILINGUAL NUMBER PARSER (ENGLISH + HINDI + MARATHI)
+  // =========================================================================
   const UNITS = {
     zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
     six: 6, seven: 7, eight: 8, nine: 9, ten: 10,
     eleven: 11, twelve: 12, thirteen: 13, fourteen: 14, fifteen: 15,
     sixteen: 16, seventeen: 17, eighteen: 18, nineteen: 19,
-    "शून्य": 0, shunya: 0, "एक": 1, ek: 1, "दो": 2, "दोन": 2, do: 2, don: 2,
-    "तीन": 3, teen: 3, "चार": 4, char: 4, chaar: 4,
+    "शून्य": 0, shunya: 0,
+    "एक": 1, ek: 1,
+    "दो": 2, "दोन": 2, do: 2, don: 2,
+    "तीन": 3, teen: 3,
+    "चार": 4, char: 4, chaar: 4,
     "पांच": 5, "पाँच": 5, panch: 5, paanch: 5,
     "छह": 6, "सहा": 6, chhah: 6, che: 6, saha: 6,
-    "सात": 7, saat: 7, sat: 7, "आठ": 8, aath: 8, ath: 8,
-    "नौ": 9, "नऊ": 9, nau: 9, "दस": 10, "दहा": 10, das: 10, daha: 10,
+    "सात": 7, saat: 7, sat: 7,
+    "आठ": 8, aath: 8, ath: 8,
+    "नौ": 9, "नऊ": 9, nau: 9,
+    "दस": 10, "दहा": 10, das: 10, daha: 10,
     "ग्यारह": 11, "अकरा": 11, gyarah: 11, akra: 11,
     "बारह": 12, "बारा": 12, barah: 12, bara: 12,
     "तेरह": 13, "तेरा": 13, terah: 13, tera: 13,
@@ -198,11 +234,13 @@
     sixty: 60, seventy: 70, eighty: 80, ninety: 90,
     "बीस": 20, "वीस": 20, bees: 20, vees: 20,
     "पच्चीस": 25, "पंचवीस": 25, pachis: 25,
-    "तीस": 30, tees: 30, "पैंतीस": 35, "पस्तीस": 35, paintis: 35, pastis: 35,
+    "तीस": 30, tees: 30,
+    "पैंतीस": 35, "पस्तीस": 35, paintis: 35, pastis: 35,
     "चालीस": 40, "चाळीस": 40, chalis: 40,
     "पैंतालीस": 45, "पंचेचाळीस": 45, paintalis: 45,
     "पचास": 50, "पन्नास": 50, pachas: 50, pannas: 50,
-    "साठ": 60, saath: 60, sath: 60, "सत्तर": 70, sattar: 70,
+    "साठ": 60, saath: 60, sath: 60,
+    "सत्तर": 70, sattar: 70,
     "अस्सी": 80, "ऐंशी": 80, assi: 80, ainshi: 80,
     "नब्बे": 90, "नव्वद": 90, nabbe: 90, navvad: 90
   };
@@ -225,7 +263,7 @@
   }
 
   function normalizeSpokenNumbers(text) {
-    let cleaned = normalizeDevanagariDigits(text.toLowerCase()).replace(/[,।!?]+/g, " ");
+    const cleaned = normalizeDevanagariDigits(text.toLowerCase()).replace(/[,।!?]+/g, " ");
     const tokens = cleaned.split(/\s+/).filter(Boolean);
     const output = [];
     let i = 0;
@@ -286,6 +324,9 @@
     return output.join(" ");
   }
 
+  // =========================================================================
+  // 6. SMART SPEECH EXTRACTION ENGINE
+  // =========================================================================
   const BILL_KEYWORDS = [
     "bill", "amount", "total", "hua", "hue", "price", "cost",
     "बिल", "अमाउंट", "टोटल", "हुआ", "हुए", "कीमत", "झाले", "रुपये"
@@ -353,18 +394,25 @@
     return { product, bill, received };
   }
 
+  // =========================================================================
+  // 7. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + AUTO-SAVE)
+  // =========================================================================
   function setRecordingUI(active) {
     if (!el.micBtn) return;
     if (active) {
       el.micBtn.classList.add("recording");
-      if (el.micLabel) el.micLabel.textContent = "Stop Recording (Auto-Saving...)";
+      if (el.micLabel) {
+        el.micLabel.textContent = "🛑 Stop Recording (Listening...)";
+      }
       if (el.micHint) {
         el.micHint.innerHTML =
-          "Auto-detecting English, Hinglish, Hindi &amp; Marathi during silence. Tap <strong>Stop Recording</strong> when done.";
+          "Mic is ACTIVE — speak naturally in English, Hindi, or Marathi. Tap <strong>Stop Recording</strong> when done.";
       }
     } else {
       el.micBtn.classList.remove("recording");
-      if (el.micLabel) el.micLabel.textContent = "Start Recording";
+      if (el.micLabel) {
+        el.micLabel.textContent = "🎤 Start Recording";
+      }
       if (el.micHint) {
         el.micHint.innerHTML =
           'Speak in any language: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
@@ -428,7 +476,7 @@
         setRecordingUI(false);
         showAlert(
           "error",
-          "Microphone permission denied. Enable microphone in browser/phone settings or use your keyboard mic."
+          "Microphone permission blocked. Allow mic access in browser settings or use your phone keyboard mic."
         );
       }
     };
@@ -441,7 +489,16 @@
           try {
             recognition = createRecognitionInstance();
             if (recognition) recognition.start();
-          } catch (_) {}
+          } catch (_) {
+            setTimeout(() => {
+              if (!userRequestedStop) {
+                try {
+                  recognition = createRecognitionInstance();
+                  if (recognition) recognition.start();
+                } catch (__) {}
+              }
+            }, 500);
+          }
         }, 250);
       } else {
         isRecording = false;
@@ -463,7 +520,7 @@
         if (el.transcriptInput) el.transcriptInput.focus();
         showAlert(
           "warning",
-          "Browser Speech API unavailable here. Tap the transcript box and use your phone keyboard mic."
+          "Browser Speech API is unavailable on this browser. Tap the text box and use your phone keyboard mic."
         );
         return;
       }
@@ -482,7 +539,9 @@
         hideAlert();
         try {
           if (recognition) {
-            try { recognition.abort(); } catch (_) {}
+            try {
+              recognition.abort();
+            } catch (_) {}
           }
           recognition = createRecognitionInstance();
           setRecordingUI(true);
@@ -493,7 +552,7 @@
           setRecordingUI(false);
           showAlert(
             "error",
-            `Could not start recording (${err.message || err.name}). Use HTTPS/localhost and allow mic permission.`
+            `Could not start recording (${err.message || err.name}). Ensure HTTPS and allow microphone access.`
           );
         }
       }
@@ -556,6 +615,9 @@
     }
   }
 
+  // =========================================================================
+  // 8. VALIDATION & CHANGE CALCULATION
+  // =========================================================================
   function recalculateChangeAndValidate() {
     const billRaw = el.fieldBill ? el.fieldBill.value.trim() : "";
     const receivedRaw = el.fieldReceived ? el.fieldReceived.value.trim() : "";
@@ -605,23 +667,33 @@
     el.alertBanner.textContent = "";
   }
 
+  // =========================================================================
+  // 9. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
+  // =========================================================================
   function updateConnectionUI(connected, labelText) {
-    if (el.cloudDot) el.cloudDot.className = `status-dot ${connected ? "online" : "offline"}`;
-    if (el.cloudStatus) el.cloudStatus.textContent = labelText;
+    if (el.cloudDot) {
+      el.cloudDot.className = `status-dot ${connected ? "online" : "offline"}`;
+    }
+    if (el.cloudStatus) {
+      el.cloudStatus.textContent = labelText;
+    }
   }
 
   async function fetchSheetTransactions() {
     if (!appsScriptUrl) {
       updateConnectionUI(false, "Connect Drive Sheet");
       if (el.emptyState) {
-        el.emptyState.textContent = "Tap 'Connect Drive Sheet' at the top to link your Google Sheet.";
+        el.emptyState.textContent =
+          "Tap 'Connect Drive Sheet' at the top to link your Google Sheet.";
       }
       renderLedgerAndDashboard();
       return;
     }
 
     updateConnectionUI(true, "Syncing...");
-    if (el.syncIndicator) el.syncIndicator.textContent = "Loading from Google Sheet...";
+    if (el.syncIndicator) {
+      el.syncIndicator.textContent = "Loading from Google Sheet...";
+    }
 
     try {
       const res = await fetch(appsScriptUrl, { method: "GET" });
@@ -630,8 +702,12 @@
       if (data.status === "ok" && Array.isArray(data.transactions)) {
         transactions = data.transactions;
         updateConnectionUI(true, "Drive Sheet Connected");
-        if (el.syncIndicator) el.syncIndicator.textContent = "Auto-Syncing to Google Drive";
-        if (el.emptyState) el.emptyState.textContent = "No transactions recorded for this date/filter.";
+        if (el.syncIndicator) {
+          el.syncIndicator.textContent = "Auto-Syncing to Google Drive";
+        }
+        if (el.emptyState) {
+          el.emptyState.textContent = "No transactions recorded for this date/filter.";
+        }
         renderLedgerAndDashboard();
       } else {
         throw new Error(data.message || "Unexpected response from Google Sheet");
@@ -639,8 +715,13 @@
     } catch (err) {
       console.error(err);
       updateConnectionUI(false, "Sheet Sync Error");
-      if (el.syncIndicator) el.syncIndicator.textContent = "Connection Failed";
-      showAlert("error", "Could not load Google Sheet. Verify your Apps Script Web App URL & 'Anyone' access.");
+      if (el.syncIndicator) {
+        el.syncIndicator.textContent = "Connection Failed";
+      }
+      showAlert(
+        "error",
+        "Could not load Google Sheet. Verify your Apps Script Web App URL & 'Anyone' access."
+      );
     }
   }
 
@@ -651,7 +732,9 @@
       return false;
     }
 
-    if (el.syncIndicator) el.syncIndicator.textContent = "Saving to Google Drive...";
+    if (el.syncIndicator) {
+      el.syncIndicator.textContent = "Saving to Google Drive...";
+    }
 
     try {
       const res = await fetch(appsScriptUrl, {
@@ -663,16 +746,23 @@
       if (result.status !== "ok") {
         throw new Error(result.message || "Google Sheet write failed");
       }
-      if (el.syncIndicator) el.syncIndicator.textContent = "Saved to Google Drive";
+      if (el.syncIndicator) {
+        el.syncIndicator.textContent = "Saved to Google Drive";
+      }
       return true;
     } catch (err) {
       console.error(err);
-      if (el.syncIndicator) el.syncIndicator.textContent = "Save Error";
+      if (el.syncIndicator) {
+        el.syncIndicator.textContent = "Save Error";
+      }
       showAlert("error", "Failed to save to Google Drive Sheet. Check internet connection.");
       return false;
     }
   }
 
+  // =========================================================================
+  // 10. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
+  // =========================================================================
   async function handleFormSubmit(e) {
     e.preventDefault();
     if (!recalculateChangeAndValidate()) return;
@@ -730,14 +820,15 @@
 
     if (el.saveBtn) {
       el.saveBtn.disabled = false;
-      el.saveBtn.textContent = el.editId && el.editId.value ? "Update Transaction" : "Save Transaction";
+      el.saveBtn.textContent =
+        el.editId && el.editId.value ? "✔ Update Transaction" : "💾 Save Transaction";
     }
   }
 
   function clearEntryForm(clearAlert = true) {
     if (el.editId) el.editId.value = "";
     if (el.entryCardTitle) el.entryCardTitle.textContent = "Transaction Entry";
-    if (el.saveBtn) el.saveBtn.textContent = "Save Transaction";
+    if (el.saveBtn) el.saveBtn.textContent = "💾 Save Transaction";
     if (el.fieldProduct) el.fieldProduct.value = "";
     if (el.fieldBill) el.fieldBill.value = "";
     if (el.fieldReceived) el.fieldReceived.value = "";
@@ -756,12 +847,14 @@
 
     if (el.editId) el.editId.value = tx.id;
     if (el.entryCardTitle) el.entryCardTitle.textContent = "Edit Transaction";
-    if (el.saveBtn) el.saveBtn.textContent = "Update Transaction";
+    if (el.saveBtn) el.saveBtn.textContent = "✔ Update Transaction";
     if (el.fieldProduct) el.fieldProduct.value = tx.product;
     if (el.fieldBill) el.fieldBill.value = tx.bill;
     if (el.fieldReceived) el.fieldReceived.value = tx.received;
     recalculateChangeAndValidate();
-    if (el.fieldProduct) el.fieldProduct.scrollIntoView({ behavior: "smooth", block: "center" });
+    if (el.fieldProduct) {
+      el.fieldProduct.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
   }
 
   async function deleteTransaction(id) {
@@ -785,9 +878,12 @@
   }
 
   function formatCurrency(amount) {
-    return "₹" + Number(amount || 0).toLocaleString("en-IN", {
-      maximumFractionDigits: 2
-    });
+    return (
+      "₹" +
+      Number(amount || 0).toLocaleString("en-IN", {
+        maximumFractionDigits: 2
+      })
+    );
   }
 
   function renderLedgerAndDashboard() {
@@ -802,7 +898,9 @@
     if (el.statSales) el.statSales.textContent = formatCurrency(totalSales);
     if (el.statReceived) el.statReceived.textContent = formatCurrency(totalReceived);
     if (el.statChange) el.statChange.textContent = formatCurrency(totalChange);
-    if (el.runningTotalPill) el.runningTotalPill.textContent = `Running Total: ${formatCurrency(totalSales)}`;
+    if (el.runningTotalPill) {
+      el.runningTotalPill.textContent = `Running Total: ${formatCurrency(totalSales)}`;
+    }
 
     if (!el.txTbody) return;
     el.txTbody.innerHTML = "";
@@ -824,8 +922,8 @@
         <td class="num">${formatCurrency(tx.received)}</td>
         <td class="num change-cell">${formatCurrency(tx.change)}</td>
         <td class="actions-col">
-          <button type="button" class="row-btn" data-action="edit" data-id="${tx.id}" title="Edit">Edit</button>
-          <button type="button" class="row-btn" data-action="delete" data-id="${tx.id}" title="Delete">Delete</button>
+          <button type="button" class="row-btn" data-action="edit" data-id="${tx.id}" title="Edit">✏️</button>
+          <button type="button" class="row-btn" data-action="delete" data-id="${tx.id}" title="Delete">🗑️</button>
         </td>
       `;
       el.txTbody.appendChild(tr);
@@ -840,6 +938,9 @@
       .replace(/"/g, "&quot;");
   }
 
+  // =========================================================================
+  // 11. EXCEL EXPORT USING SHEETJS (XLSX)
+  // =========================================================================
   function exportToExcel() {
     if (typeof XLSX === "undefined") {
       showAlert("error", "SheetJS library failed to load.");
@@ -897,6 +998,9 @@
     showAlert("success", `Exported ${fileName}`);
   }
 
+  // =========================================================================
+  // 12. EVENT LISTENERS & INITIALIZATION
+  // =========================================================================
   function bindEvents() {
     if (el.transcriptInput) {
       el.transcriptInput.addEventListener("input", () => {
@@ -911,11 +1015,18 @@
     }
 
     [el.fieldBill, el.fieldReceived].forEach((input) => {
-      if (input) input.addEventListener("input", recalculateChangeAndValidate);
+      if (input) {
+        input.addEventListener("input", recalculateChangeAndValidate);
+      }
     });
 
-    if (el.form) el.form.addEventListener("submit", handleFormSubmit);
-    if (el.clearFormBtn) el.clearFormBtn.addEventListener("click", () => clearEntryForm(true));
+    if (el.form) {
+      el.form.addEventListener("submit", handleFormSubmit);
+    }
+
+    if (el.clearFormBtn) {
+      el.clearFormBtn.addEventListener("click", () => clearEntryForm(true));
+    }
 
     if (el.txTbody) {
       el.txTbody.addEventListener("click", (e) => {
@@ -927,8 +1038,14 @@
       });
     }
 
-    if (el.searchInput) el.searchInput.addEventListener("input", renderLedgerAndDashboard);
-    if (el.dateFilter) el.dateFilter.addEventListener("change", renderLedgerAndDashboard);
+    if (el.searchInput) {
+      el.searchInput.addEventListener("input", renderLedgerAndDashboard);
+    }
+
+    if (el.dateFilter) {
+      el.dateFilter.addEventListener("change", renderLedgerAndDashboard);
+    }
+
     if (el.todayBtn) {
       el.todayBtn.addEventListener("click", () => {
         if (el.dateFilter) el.dateFilter.value = getTodayISO();
@@ -936,22 +1053,33 @@
       });
     }
 
-    if (el.exportExcelBtn) el.exportExcelBtn.addEventListener("click", exportToExcel);
-    if (el.refreshBtn) el.refreshBtn.addEventListener("click", fetchSheetTransactions);
+    if (el.exportExcelBtn) {
+      el.exportExcelBtn.addEventListener("click", exportToExcel);
+    }
+
+    if (el.refreshBtn) {
+      el.refreshBtn.addEventListener("click", fetchSheetTransactions);
+    }
 
     if (el.themeToggle) {
       el.themeToggle.addEventListener("click", () => {
         const isDark = document.body.classList.toggle("dark-mode");
-        el.themeToggle.textContent = isDark ? "Light" : "Dark";
+        el.themeToggle.textContent = isDark ? "☀️" : "🌙";
       });
     }
 
     if (el.clearAllBtn && el.confirmModal) {
-      el.clearAllBtn.addEventListener("click", () => el.confirmModal.classList.remove("hidden"));
+      el.clearAllBtn.addEventListener("click", () => {
+        el.confirmModal.classList.remove("hidden");
+      });
     }
+
     if (el.cancelClearBtn && el.confirmModal) {
-      el.cancelClearBtn.addEventListener("click", () => el.confirmModal.classList.add("hidden"));
+      el.cancelClearBtn.addEventListener("click", () => {
+        el.confirmModal.classList.add("hidden");
+      });
     }
+
     if (el.confirmClearBtn) {
       el.confirmClearBtn.addEventListener("click", async () => {
         if (el.confirmModal) el.confirmModal.classList.add("hidden");
@@ -970,9 +1098,13 @@
         el.sheetModal.classList.remove("hidden");
       });
     }
+
     if (el.closeSheetModal && el.sheetModal) {
-      el.closeSheetModal.addEventListener("click", () => el.sheetModal.classList.add("hidden"));
+      el.closeSheetModal.addEventListener("click", () => {
+        el.sheetModal.classList.add("hidden");
+      });
     }
+
     if (el.connectSheetBtn) {
       el.connectSheetBtn.addEventListener("click", () => {
         const url = el.scriptUrlInput ? el.scriptUrlInput.value.trim() : "";
