@@ -1,9 +1,9 @@
 /**
  * MedVoice POS — Universal Mobile Browser Cash Register
- * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
- * - Auto-detects English, Hinglish, Hindi, and Marathi
+ * - Manual language selector (mr-IN Marathi, hi-IN Hindi, en-IN English/Hinglish)
+ * - Converts English number words/digits + Marathi/Hindi number words/digits seamlessly
  * - Continuous silence-proof recording until user taps Stop
- * - SheetJS (.xlsx) daily export
+ * - Auto-saves valid transactions directly to Google Drive Sheet (Zero localStorage)
  */
 
 (function () {
@@ -12,7 +12,7 @@
   // =========================================================================
   // 1. CONFIGURATION (OPTIONAL: PASTE YOUR APPS SCRIPT URL INSIDE QUOTES)
   // =========================================================================
-  const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyP7Bqa77l4kRZPr34JDgUVRX25mwDW67pSTG3CVt_CP4p1N5UKr8bFxOImh7cRIdED/exec";
+  const DEFAULT_APPS_SCRIPT_URL = "";
 
   // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
@@ -21,7 +21,6 @@
   let userRequestedStop = false;
   let recognition = null;
   let restartTimer = null;
-  let activeSpeechLocale = "en-IN";
   let isAutoSaving = false;
   let lastAutoSavedSignature = "";
   let lastAutoSavedTime = 0;
@@ -47,7 +46,7 @@
     refreshBtn: document.getElementById("refresh-btn"),
     themeToggle: document.getElementById("theme-toggle"),
 
-    detectedLangBadge: document.getElementById("detected-lang-badge"),
+    voiceLang: document.getElementById("voice-lang"),
     micBtn: document.getElementById("mic-btn"),
     micLabel: document.getElementById("mic-label"),
     micHint: document.getElementById("mic-hint"),
@@ -90,6 +89,10 @@
     closeSheetModal: document.getElementById("close-sheet-modal"),
     connectSheetBtn: document.getElementById("connect-sheet-btn")
   };
+
+  function getSelectedLocale() {
+    return (el.voiceLang && el.voiceLang.value) || "mr-IN";
+  }
 
   // =========================================================================
   // 3. DATE & CLOCK
@@ -135,72 +138,7 @@
   }
 
   // =========================================================================
-  // 4. AUTOMATIC LANGUAGE DETECTION (ENGLISH / HINGLISH / HINDI / MARATHI)
-  // =========================================================================
-  const MARATHI_MARKERS = [
-    "झाले", "दिले", "दिला", "ग्राहकाने", "दोन", "सहा", "नऊ", "दहा",
-    "अकरा", "बारा", "चौदा", "पंधरा", "सोळा", "सतरा", "अठरा",
-    "पन्नास", "चाळीस", "नव्वद", "घेतले", "रुपये"
-  ];
-
-  const HINDI_MARKERS = [
-    "हुआ", "हुए", "दिया", "दिये", "दिए", "ग्राहक", "पचास", "चालीस",
-    "नब्बे", "ग्यारह", "बारह", "चौदह", "पंद्रह", "सोलह", "सत्रह", "अठारह",
-    "आपने", "लिया", "कीमत"
-  ];
-
-  const HINGLISH_MARKERS = [
-    "hua", "hue", "diya", "diye", "apne", "liya", "customer", "rupees", "rs"
-  ];
-
-  function detectSpokenLanguage(text) {
-    const trimmed = (text || "").trim();
-    if (!trimmed) {
-      return { label: "Auto-Detect: Ready", locale: "en-IN" };
-    }
-
-    const hasDevanagari = /[\u0900-\u097F]/.test(trimmed);
-    const lower = trimmed.toLowerCase();
-
-    if (hasDevanagari) {
-      let mrScore = 0;
-      let hiScore = 0;
-      MARATHI_MARKERS.forEach((w) => {
-        if (trimmed.includes(w)) mrScore++;
-      });
-      HINDI_MARKERS.forEach((w) => {
-        if (trimmed.includes(w)) hiScore++;
-      });
-
-      if (mrScore > hiScore) {
-        return { label: "Auto-Detected: मराठी (Marathi)", locale: "mr-IN" };
-      }
-      if (hiScore > mrScore) {
-        return { label: "Auto-Detected: हिन्दी (Hindi)", locale: "hi-IN" };
-      }
-      return { label: "Auto-Detected: हिन्दी / मराठी", locale: "hi-IN" };
-    }
-
-    const hasHinglish = HINGLISH_MARKERS.some((w) =>
-      new RegExp(`\\b${w}\\b`, "i").test(lower)
-    );
-    if (hasHinglish) {
-      return { label: "Auto-Detected: Hinglish / English", locale: "en-IN" };
-    }
-
-    return { label: "Auto-Detected: English", locale: "en-IN" };
-  }
-
-  function updateDetectedLanguageBadge(text) {
-    const info = detectSpokenLanguage(text);
-    if (el.detectedLangBadge) {
-      el.detectedLangBadge.textContent = info.label;
-    }
-    activeSpeechLocale = info.locale;
-  }
-
-  // =========================================================================
-  // 5. MULTILINGUAL NUMBER PARSER (ENGLISH + HINDI + MARATHI)
+  // 4. MULTILINGUAL NUMBER PARSER (ENGLISH + MARATHI + HINDI MIXED)
   // =========================================================================
   const UNITS = {
     zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
@@ -246,8 +184,8 @@
   };
 
   const SCALES = {
-    hundred: 100, "सौ": 100, "शे": 100, sau: 100, she: 100,
-    thousand: 1000, "हजार": 1000, hajar: 1000, hazaar: 1000
+    hundred: 100, "सौ": 100, "शे": 100, "शंभर": 100, sau: 100, she: 100,
+    thousand: 1000, "हजार": 1000, "हज़ार": 1000, hajar: 1000, hazaar: 1000
   };
 
   function normalizeDevanagariDigits(str) {
@@ -304,6 +242,7 @@
           current = 0;
           lastWasUnitBelowTen = false;
         } else if (val >= 20 && val < 100) {
+          // Handles "one twenty" -> 120 or "two fifty" -> 250
           if (lastWasUnitBelowTen && current >= 1 && current <= 9) {
             current = current * 100 + val;
           } else {
@@ -325,7 +264,7 @@
   }
 
   // =========================================================================
-  // 6. SMART SPEECH EXTRACTION ENGINE
+  // 5. SMART SPEECH EXTRACTION ENGINE
   // =========================================================================
   const BILL_KEYWORDS = [
     "bill", "amount", "total", "hua", "hue", "price", "cost",
@@ -395,7 +334,7 @@
   }
 
   // =========================================================================
-  // 7. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + AUTO-SAVE)
+  // 6. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + AUTO-SAVE)
   // =========================================================================
   function setRecordingUI(active) {
     if (!el.micBtn) return;
@@ -406,7 +345,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          "Mic is ACTIVE — speak naturally in English, Hindi, or Marathi. Tap <strong>Stop Recording</strong> when done.";
+          "Mic is ACTIVE — speak naturally; English numbers in Marathi speech are converted automatically. Tap <strong>Stop Recording</strong> when done.";
       }
     } else {
       el.micBtn.classList.remove("recording");
@@ -415,7 +354,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          'Speak in any language: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
+          'Speak naturally: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
       }
     }
   }
@@ -429,7 +368,7 @@
     rec.continuous = true;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
-    rec.lang = activeSpeechLocale || "en-IN";
+    rec.lang = getSelectedLocale();
 
     rec.onstart = () => {
       isRecording = true;
@@ -535,7 +474,6 @@
         } catch (_) {}
       } else {
         userRequestedStop = false;
-        activeSpeechLocale = "en-IN";
         hideAlert();
         try {
           if (recognition) {
@@ -560,7 +498,6 @@
   }
 
   async function applyParsedSpeechToForm(text, autoSave = false) {
-    updateDetectedLanguageBadge(text);
     const parsed = parseVoiceTransaction(text);
 
     if (parsed.product && el.fieldProduct) el.fieldProduct.value = parsed.product;
@@ -616,7 +553,7 @@
   }
 
   // =========================================================================
-  // 8. VALIDATION & CHANGE CALCULATION
+  // 7. VALIDATION & CHANGE CALCULATION
   // =========================================================================
   function recalculateChangeAndValidate() {
     const billRaw = el.fieldBill ? el.fieldBill.value.trim() : "";
@@ -668,7 +605,7 @@
   }
 
   // =========================================================================
-  // 9. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
+  // 8. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
   // =========================================================================
   function updateConnectionUI(connected, labelText) {
     if (el.cloudDot) {
@@ -761,7 +698,7 @@
   }
 
   // =========================================================================
-  // 10. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
+  // 9. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
   // =========================================================================
   async function handleFormSubmit(e) {
     e.preventDefault();
@@ -837,7 +774,6 @@
       el.fieldChange.classList.remove("negative");
     }
     if (el.transcriptInput) el.transcriptInput.value = "";
-    updateDetectedLanguageBadge("");
     if (clearAlert) hideAlert();
   }
 
@@ -939,7 +875,7 @@
   }
 
   // =========================================================================
-  // 11. EXCEL EXPORT USING SHEETJS (XLSX)
+  // 10. EXCEL EXPORT USING SHEETJS (XLSX)
   // =========================================================================
   function exportToExcel() {
     if (typeof XLSX === "undefined") {
@@ -999,9 +935,19 @@
   }
 
   // =========================================================================
-  // 12. EVENT LISTENERS & INITIALIZATION
+  // 11. EVENT LISTENERS & INITIALIZATION
   // =========================================================================
   function bindEvents() {
+    if (el.voiceLang) {
+      el.voiceLang.addEventListener("change", () => {
+        if (recognition && isRecording && !userRequestedStop) {
+          try {
+            recognition.stop(); // onend automatically restarts with the newly selected language
+          } catch (_) {}
+        }
+      });
+    }
+
     if (el.transcriptInput) {
       el.transcriptInput.addEventListener("input", () => {
         applyParsedSpeechToForm(el.transcriptInput.value, false);
@@ -1128,7 +1074,6 @@
   function init() {
     startClock();
     if (el.dateFilter) el.dateFilter.value = getTodayISO();
-    updateDetectedLanguageBadge("");
     initSpeechRecognition();
     bindEvents();
 
