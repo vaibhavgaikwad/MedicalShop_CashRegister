@@ -1,9 +1,8 @@
 /**
- * MedVoice POS — Universal Mobile Browser Cash Register
- * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
- * - Works on Android Chrome, iOS Safari, Firefox, Samsung Internet
- * - Supports English, Hinglish, Hindi, and Marathi voice/number parsing
- * - SheetJS (.xlsx) daily export
+ * MedVoice POS — Continuous Hands-Free Voice Cash Register
+ * - Keeps recording continuously until the user taps "Stop Recording"
+ * - Automatically extracts Product, Bill, Received & Change on each spoken phrase
+ * - Automatically saves valid transactions directly to Google Drive Sheet (Zero localStorage)
  */
 
 (function () {
@@ -18,7 +17,11 @@
   let appsScriptUrl = getInitialScriptUrl();
   let transactions = [];
   let isRecording = false;
+  let userRequestedStop = false;
   let recognition = null;
+  let isAutoSaving = false;
+  let lastAutoSavedSignature = "";
+  let lastAutoSavedTime = 0;
 
   function getInitialScriptUrl() {
     const params = new URLSearchParams(window.location.search);
@@ -321,17 +324,16 @@
   }
 
   // =========================================================================
-  // 6. CROSS-BROWSER MOBILE VOICE INPUT (WEB SPEECH API + KEYBOARD FALLBACK)
+  // 6. CONTINUOUS RECORDING & AUTO-SAVE TO GOOGLE SHEET
   // =========================================================================
   function initSpeechRecognition() {
     const SpeechRecognition =
       window.SpeechRecognition || window.webkitSpeechRecognition;
 
     if (!SpeechRecognition) {
-      // Universal mobile fallback (iOS Safari / Firefox / In-App Browsers)
       el.micLabel.textContent = "Tap to Dictate (Keyboard Mic)";
       el.micHint.innerHTML =
-        "Your mobile browser uses keyboard voice typing: tap the button above, then tap the <strong>🎤 mic icon</strong> on your phone keyboard.";
+        "Your mobile browser uses keyboard voice typing: tap above, then tap the <strong>🎤 mic icon</strong> on your phone keyboard.";
       el.micBtn.addEventListener("click", () => {
         el.transcriptInput.focus();
       });
@@ -339,56 +341,94 @@
     }
 
     recognition = new SpeechRecognition();
-    recognition.continuous = false;
+    // Continuous mode: keeps listening until the user explicitly taps Stop
+    recognition.continuous = true;
     recognition.interimResults = true;
     recognition.maxAlternatives = 1;
 
     recognition.onstart = () => {
       isRecording = true;
       el.micBtn.classList.add("recording");
-      el.micLabel.textContent = "Listening... (Tap to Stop)";
-      hideAlert();
+      el.micLabel.textContent = "🛑 Stop Recording (Auto-Saving...)";
+      el.micHint.innerHTML =
+        "Listening continuously — speak each sale clearly. Tap <strong>Stop Recording</strong> when finished.";
     };
 
     recognition.onresult = (event) => {
       let interim = "";
-      let finalText = "";
+      let finalChunk = "";
 
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const piece = event.results[i][0].transcript;
         if (event.results[i].isFinal) {
-          finalText += piece;
+          finalChunk += piece;
         } else {
           interim += piece;
         }
       }
 
-      el.transcriptInput.value = finalText || interim;
-      if (finalText) {
-        applyParsedSpeechToForm(finalText);
+      if (interim) {
+        el.transcriptInput.value = interim;
+        // Preview extracted numbers live while speaking
+        applyParsedSpeechToForm(interim, false);
+      }
+
+      if (finalChunk.trim()) {
+        const cleanSpeech = finalChunk.trim();
+        el.transcriptInput.value = cleanSpeech;
+        // Automatically recognize amounts and save directly to Google Sheet
+        applyParsedSpeechToForm(cleanSpeech, true);
       }
     };
 
     recognition.onerror = (event) => {
-      stopRecordingUI();
-      if (event.error === "not-allowed") {
+      if (event.error === "no-speech" || event.error === "aborted") {
+        // Ignore silence timeouts; onend will automatically keep recording active
+        return;
+      }
+      if (event.error === "not-allowed" || event.error === "service-not-allowed") {
+        userRequestedStop = true;
+        stopRecordingUI();
         showAlert(
           "error",
-          "Mic permission denied. Allow microphone access in browser settings or use your keyboard mic in the text box."
+          "Mic permission denied. Allow microphone access in browser settings or use your keyboard mic."
         );
-      } else if (event.error !== "aborted") {
-        showAlert("error", `Voice error (${event.error}). You can also dictate directly into the text box.`);
+      } else {
+        showAlert("warning", `Voice notice (${event.error}) — still listening...`);
       }
     };
 
     recognition.onend = () => {
-      stopRecordingUI();
+      // Mobile browsers often end continuous sessions after ~10-30s of silence.
+      // Automatically restart unless the user explicitly clicked Stop Recording.
+      if (!userRequestedStop) {
+        try {
+          recognition.lang = el.voiceLang.value;
+          recognition.start();
+        } catch (err) {
+          setTimeout(() => {
+            if (!userRequestedStop) {
+              try {
+                recognition.start();
+              } catch (_) {}
+            }
+          }, 250);
+        }
+      } else {
+        stopRecordingUI();
+      }
     };
 
     el.micBtn.addEventListener("click", () => {
       if (isRecording) {
+        // User explicitly stopped recording
+        userRequestedStop = true;
         recognition.stop();
+        stopRecordingUI();
       } else {
+        // Start continuous recording session
+        userRequestedStop = false;
+        hideAlert();
         recognition.lang = el.voiceLang.value;
         try {
           recognition.start();
@@ -402,15 +442,70 @@
   function stopRecordingUI() {
     isRecording = false;
     el.micBtn.classList.remove("recording");
-    el.micLabel.textContent = "Start Recording";
+    el.micLabel.textContent = "🎤 Start Recording";
+    el.micHint.innerHTML =
+      'Speak: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
   }
 
-  function applyParsedSpeechToForm(text) {
+  /**
+   * Populates form fields from parsed speech, and when autoSave = true,
+   * automatically posts valid transactions to Google Drive Sheet.
+   */
+  async function applyParsedSpeechToForm(text, autoSave = false) {
     const parsed = parseVoiceTransaction(text);
+
     if (parsed.product) el.fieldProduct.value = parsed.product;
     el.fieldBill.value = parsed.bill !== null ? parsed.bill : "";
     el.fieldReceived.value = parsed.received !== null ? parsed.received : "";
-    recalculateChangeAndValidate();
+
+    const isValid = recalculateChangeAndValidate();
+
+    if (autoSave && isValid && !isAutoSaving) {
+      const product = el.fieldProduct.value.trim() || "General Medicine";
+      const bill = parseFloat(el.fieldBill.value);
+      const received = parseFloat(el.fieldReceived.value);
+      const change = Number((received - bill).toFixed(2));
+
+      // Guard against duplicate triggers for the exact same utterance within 4 seconds
+      const signature = `${product.toLowerCase()}|${bill}|${received}`;
+      const nowMs = Date.now();
+      if (signature === lastAutoSavedSignature && nowMs - lastAutoSavedTime < 4000) {
+        return;
+      }
+
+      isAutoSaving = true;
+      lastAutoSavedSignature = signature;
+      lastAutoSavedTime = nowMs;
+
+      const newTx = {
+        id: "tx_" + nowMs + "_" + Math.random().toString(36).slice(2, 6),
+        date: getTodayISO(),
+        time: formatTime12Hour(),
+        product,
+        bill,
+        received,
+        change
+      };
+
+      const ok = await sendSheetMutation({ action: "add", transaction: newTx });
+      isAutoSaving = false;
+
+      if (ok) {
+        transactions.unshift(newTx);
+        renderLedgerAndDashboard();
+        showAlert(
+          "success",
+          `✅ Auto-Saved to Sheet: ${product} | Bill: ₹${bill} | Recv: ₹${received} | Change: ₹${change}`
+        );
+
+        // Reset fields shortly after saving so the cashier is ready for the next customer
+        setTimeout(() => {
+          if (!el.editId.value) {
+            clearEntryForm(false);
+          }
+        }, 1200);
+      }
+    }
   }
 
   // =========================================================================
@@ -487,7 +582,7 @@
       if (data.status === "ok" && Array.isArray(data.transactions)) {
         transactions = data.transactions;
         updateConnectionUI(true, "Drive Sheet Connected");
-        el.syncIndicator.textContent = "☁️ Synced with Google Drive";
+        el.syncIndicator.textContent = "☁️ Auto-Syncing to Google Drive";
         el.emptyState.textContent = "No transactions recorded for this date/filter.";
         renderLedgerAndDashboard();
       } else {
@@ -511,7 +606,6 @@
     el.syncIndicator.textContent = "☁️ Saving to Google Drive...";
 
     try {
-      // text/plain avoids CORS preflight issues on mobile browsers with Google Apps Script
       const res = await fetch(appsScriptUrl, {
         method: "POST",
         headers: { "Content-Type": "text/plain;charset=utf-8" },
@@ -532,7 +626,7 @@
   }
 
   // =========================================================================
-  // 9. CRUD HANDLERS & UI RENDERING
+  // 9. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
   // =========================================================================
   async function handleFormSubmit(e) {
     e.preventDefault();
@@ -757,16 +851,22 @@
   // =========================================================================
   function bindEvents() {
     el.voiceLang.addEventListener("change", () => {
-      if (recognition) recognition.lang = el.voiceLang.value;
+      if (recognition) {
+        recognition.lang = el.voiceLang.value;
+        // Restart active session cleanly with the newly selected language
+        if (isRecording) {
+          recognition.stop();
+        }
+      }
     });
 
-    // Live parsing when typing or dictating via mobile keyboard mic
+    // Live parsing when typing manually; "Extract Values" triggers auto-save
     el.transcriptInput.addEventListener("input", () => {
-      applyParsedSpeechToForm(el.transcriptInput.value);
+      applyParsedSpeechToForm(el.transcriptInput.value, false);
     });
 
     el.reparseBtn.addEventListener("click", () => {
-      applyParsedSpeechToForm(el.transcriptInput.value);
+      applyParsedSpeechToForm(el.transcriptInput.value, true);
     });
 
     [el.fieldBill, el.fieldReceived].forEach((input) => {
