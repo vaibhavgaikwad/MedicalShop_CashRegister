@@ -1,8 +1,9 @@
 /**
- * MedVoice POS — Continuous Hands-Free Voice Cash Register
- * - Keeps recording continuously until the user taps "Stop Recording"
- * - Automatically extracts Product, Bill, Received & Change on each spoken phrase
- * - Automatically saves valid transactions directly to Google Drive Sheet (Zero localStorage)
+ * MedVoice POS — Universal Mobile Browser Cash Register
+ * - Auto-detects English, Hinglish, Hindi, and Marathi (no manual language selection)
+ * - Keeps recording continuously during silence until user taps Stop
+ * - Automatically extracts Product, Bill, Received & Change and saves to Google Drive Sheet
+ * - Zero localStorage
  */
 
 (function () {
@@ -19,6 +20,8 @@
   let isRecording = false;
   let userRequestedStop = false;
   let recognition = null;
+  let restartTimer = null;
+  let activeSpeechLocale = "en-IN";
   let isAutoSaving = false;
   let lastAutoSavedSignature = "";
   let lastAutoSavedTime = 0;
@@ -41,7 +44,7 @@
     themeToggle: document.getElementById("theme-toggle"),
 
     // Voice & Transcript
-    voiceLang: document.getElementById("voice-lang"),
+    detectedLangBadge: document.getElementById("detected-lang-badge"),
     micBtn: document.getElementById("mic-btn"),
     micLabel: document.getElementById("mic-label"),
     micHint: document.getElementById("mic-hint"),
@@ -129,7 +132,72 @@
   }
 
   // =========================================================================
-  // 4. MULTILINGUAL NUMBER PARSER (ENGLISH + HINDI + MARATHI)
+  // 4. AUTOMATIC LANGUAGE DETECTION (ENGLISH / HINGLISH / HINDI / MARATHI)
+  // =========================================================================
+  const MARATHI_MARKERS = [
+    "झाले", "दिले", "दिला", "ग्राहकाने", "दोन", "सहा", "नऊ", "दहा",
+    "अकरा", "बारा", "चौदा", "पंधरा", "सोळा", "सतरा", "अठरा",
+    "पन्नास", "चाळीस", "नव्वद", "घेतले", "रुपये"
+  ];
+
+  const HINDI_MARKERS = [
+    "हुआ", "हुए", "दिया", "दिये", "दिए", "ग्राहक", "पचास", "चालीस",
+    "नब्बे", "ग्यारह", "बारह", "चौदह", "पंद्रह", "सोलह", "सत्रह", "अठारह",
+    "आपने", "लिया", "कीमत"
+  ];
+
+  const HINGLISH_MARKERS = [
+    "hua", "hue", "diya", "diye", "apne", "liya", "customer", "rupees", "rs"
+  ];
+
+  function detectSpokenLanguage(text) {
+    const trimmed = (text || "").trim();
+    if (!trimmed) {
+      return { label: "Auto-Detect: Ready", locale: "en-IN" };
+    }
+
+    const hasDevanagari = /[\u0900-\u097F]/.test(trimmed);
+    const lower = trimmed.toLowerCase();
+
+    if (hasDevanagari) {
+      let mrScore = 0;
+      let hiScore = 0;
+      MARATHI_MARKERS.forEach((w) => {
+        if (trimmed.includes(w)) mrScore++;
+      });
+      HINDI_MARKERS.forEach((w) => {
+        if (trimmed.includes(w)) hiScore++;
+      });
+
+      if (mrScore > hiScore) {
+        return { label: "Auto-Detected: मराठी (Marathi)", locale: "mr-IN" };
+      }
+      if (hiScore > mrScore) {
+        return { label: "Auto-Detected: हिन्दी (Hindi)", locale: "hi-IN" };
+      }
+      return { label: "Auto-Detected: हिन्दी / मराठी", locale: "hi-IN" };
+    }
+
+    const hasHinglish = HINGLISH_MARKERS.some((w) =>
+      new RegExp(`\\b${w}\\b`, "i").test(lower)
+    );
+    if (hasHinglish) {
+      return { label: "Auto-Detected: Hinglish / English", locale: "en-IN" };
+    }
+
+    return { label: "Auto-Detected: English", locale: "en-IN" };
+  }
+
+  function updateDetectedLanguageBadge(text) {
+    const info = detectSpokenLanguage(text);
+    if (el.detectedLangBadge) {
+      el.detectedLangBadge.textContent = `🌐 ${info.label}`;
+    }
+    activeSpeechLocale = info.locale;
+  }
+
+  // =========================================================================
+  // 5. MULTILINGUAL NUMBER PARSER (ENGLISH + HINDI + MARATHI)
   // =========================================================================
   const UNITS = {
     zero: 0, one: 1, two: 2, three: 3, four: 4, five: 5,
@@ -234,7 +302,7 @@
           lastWasUnitBelowTen = false;
         } else if (val >= 20 && val < 100) {
           if (lastWasUnitBelowTen && current >= 1 && current <= 9) {
-            current = current * 100 + val; // "one twenty" -> 120
+            current = current * 100 + val;
           } else {
             current += val;
           }
@@ -254,7 +322,7 @@
   }
 
   // =========================================================================
-  // 5. SMART SPEECH EXTRACTION ENGINE
+  // 6. SMART SPEECH EXTRACTION ENGINE
   // =========================================================================
   const BILL_KEYWORDS = [
     "bill", "amount", "total", "hua", "hue", "price", "cost",
@@ -289,7 +357,7 @@
     if (bill === null || received === null) {
       const strippedDosage = normalized.replace(
         /\b([a-z\u0900-\u097F]+)\s+(250|500|650|1000)\b/gi,
-        "$1_DOSAGE_$2"
+        "\$1_DOSAGE_\$2"
       );
       const nums = [...strippedDosage.matchAll(/\b(\d+(?:\.\d+)?)\b/g)].map((m) =>
         parseFloat(m[1])
@@ -300,7 +368,7 @@
 
     const allKeywords = [...BILL_KEYWORDS, ...RECEIVED_KEYWORDS]
       .sort((a, b) => b.length - a.length)
-      .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      .map((k) => k.replace(/[.*+?^\${}()|[\]\\]/g, "\\\$&"));
 
     const splitRegex = new RegExp(`\\b(?:${allKeywords.join("|")})\\b`, "i");
     let productSegment = normalized.split(splitRegex)[0] || "";
@@ -310,7 +378,7 @@
         /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले)\s+/i,
         ""
       )
-      .replace(/[,\-]+$/g, "")
+      .replace(/[,\-]+\$/g, "")
       .trim();
 
     const product = productSegment
@@ -324,37 +392,26 @@
   }
 
   // =========================================================================
-  // 6. CONTINUOUS RECORDING & AUTO-SAVE TO GOOGLE SHEET
+  // 7. CONTINUOUS SILENCE-PROOF RECORDING & AUTO-SAVE TO GOOGLE SHEET
   // =========================================================================
-  function initSpeechRecognition() {
+  function createRecognitionInstance() {
     const SpeechRecognition =
       window.SpeechRecognition || window.webkitSpeechRecognition;
+    if (!SpeechRecognition) return null;
 
-    if (!SpeechRecognition) {
-      el.micLabel.textContent = "Tap to Dictate (Keyboard Mic)";
-      el.micHint.innerHTML =
-        "Your mobile browser uses keyboard voice typing: tap above, then tap the <strong>🎤 mic icon</strong> on your phone keyboard.";
-      el.micBtn.addEventListener("click", () => {
-        el.transcriptInput.focus();
-      });
-      return;
-    }
+    const rec = new SpeechRecognition();
+    rec.continuous = true;
+    rec.interimResults = true;
+    rec.maxAlternatives = 1;
+    // Start with "en-IN" (best for English + Hinglish) or the latest detected Indic locale
+    rec.lang = activeSpeechLocale || "en-IN";
 
-    recognition = new SpeechRecognition();
-    // Continuous mode: keeps listening until the user explicitly taps Stop
-    recognition.continuous = true;
-    recognition.interimResults = true;
-    recognition.maxAlternatives = 1;
-
-    recognition.onstart = () => {
+    rec.onstart = () => {
       isRecording = true;
-      el.micBtn.classList.add("recording");
-      el.micLabel.textContent = "🛑 Stop Recording (Auto-Saving...)";
-      el.micHint.innerHTML =
-        "Listening continuously — speak each sale clearly. Tap <strong>Stop Recording</strong> when finished.";
+      setRecordingUI(true);
     };
 
-    recognition.onresult = (event) => {
+    rec.onresult = (event) => {
       let interim = "";
       let finalChunk = "";
 
@@ -369,89 +426,120 @@
 
       if (interim) {
         el.transcriptInput.value = interim;
-        // Preview extracted numbers live while speaking
+        updateDetectedLanguageBadge(interim);
         applyParsedSpeechToForm(interim, false);
       }
 
       if (finalChunk.trim()) {
         const cleanSpeech = finalChunk.trim();
         el.transcriptInput.value = cleanSpeech;
-        // Automatically recognize amounts and save directly to Google Sheet
+        updateDetectedLanguageBadge(cleanSpeech);
         applyParsedSpeechToForm(cleanSpeech, true);
       }
     };
 
-    recognition.onerror = (event) => {
-      if (event.error === "no-speech" || event.error === "aborted") {
-        // Ignore silence timeouts; onend will automatically keep recording active
+    rec.onerror = (event) => {
+      // Never stop recording or display error banners on silence/timeouts
+      if (
+        event.error === "no-speech" ||
+        event.error === "aborted" ||
+        event.error === "network"
+      ) {
         return;
       }
+
       if (event.error === "not-allowed" || event.error === "service-not-allowed") {
         userRequestedStop = true;
-        stopRecordingUI();
+        isRecording = false;
+        setRecordingUI(false);
         showAlert(
           "error",
-          "Mic permission denied. Allow microphone access in browser settings or use your keyboard mic."
+          "Mic permission denied. Allow microphone access in browser settings."
         );
-      } else {
-        showAlert("warning", `Voice notice (${event.error}) — still listening...`);
       }
     };
 
-    recognition.onend = () => {
-      // Mobile browsers often end continuous sessions after ~10-30s of silence.
-      // Automatically restart unless the user explicitly clicked Stop Recording.
+    rec.onend = () => {
       if (!userRequestedStop) {
-        try {
-          recognition.lang = el.voiceLang.value;
-          recognition.start();
-        } catch (err) {
-          setTimeout(() => {
-            if (!userRequestedStop) {
-              try {
-                recognition.start();
-              } catch (_) {}
-            }
-          }, 250);
-        }
+        clearTimeout(restartTimer);
+        restartTimer = setTimeout(() => {
+          if (userRequestedStop) return;
+          try {
+            recognition = createRecognitionInstance();
+            if (recognition) recognition.start();
+          } catch (err) {
+            setTimeout(() => {
+              if (!userRequestedStop && recognition) {
+                try {
+                  recognition.start();
+                } catch (_) {}
+              }
+            }, 500);
+          }
+        }, 250);
       } else {
-        stopRecordingUI();
+        isRecording = false;
+        setRecordingUI(false);
       }
     };
+
+    return rec;
+  }
+
+  function initSpeechRecognition() {
+    const SpeechRecognition =
+      window.SpeechRecognition || window.webkitSpeechRecognition;
+
+    if (!SpeechRecognition) {
+      el.micLabel.textContent = "Tap to Dictate (Keyboard Mic)";
+      el.micHint.innerHTML =
+        "Tap above, then tap the <strong>🎤 mic icon</strong> on your phone keyboard in any language.";
+      el.micBtn.addEventListener("click", () => {
+        el.transcriptInput.focus();
+      });
+      return;
+    }
+
+    recognition = createRecognitionInstance();
 
     el.micBtn.addEventListener("click", () => {
-      if (isRecording) {
-        // User explicitly stopped recording
+      if (!userRequestedStop && isRecording) {
         userRequestedStop = true;
-        recognition.stop();
-        stopRecordingUI();
-      } else {
-        // Start continuous recording session
-        userRequestedStop = false;
-        hideAlert();
-        recognition.lang = el.voiceLang.value;
+        clearTimeout(restartTimer);
+        isRecording = false;
+        setRecordingUI(false);
         try {
-          recognition.start();
-        } catch (err) {
-          recognition.stop();
-        }
+          if (recognition) recognition.stop();
+        } catch (_) {}
+      } else {
+        userRequestedStop = false;
+        activeSpeechLocale = "en-IN";
+        hideAlert();
+        setRecordingUI(true);
+        try {
+          recognition = createRecognitionInstance();
+          if (recognition) recognition.start();
+        } catch (_) {}
       }
     });
   }
 
-  function stopRecordingUI() {
-    isRecording = false;
-    el.micBtn.classList.remove("recording");
-    el.micLabel.textContent = "🎤 Start Recording";
-    el.micHint.innerHTML =
-      'Speak: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
+  function setRecordingUI(active) {
+    if (active) {
+      el.micBtn.classList.add("recording");
+      el.micLabel.textContent = "🛑 Stop Recording (Auto-Saving...)";
+      el.micHint.innerHTML =
+        "Auto-detecting English, Hinglish, Hindi &amp; Marathi during silence. Tap <strong>Stop Recording</strong> when done.";
+    } else {
+      el.micBtn.classList.remove("recording");
+      el.micLabel.textContent = "🎤 Start Recording";
+      el.micHint.innerHTML =
+        'Speak in any language: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
+    }
   }
 
-  /**
-   * Populates form fields from parsed speech, and when autoSave = true,
-   * automatically posts valid transactions to Google Drive Sheet.
-   */
   async function applyParsedSpeechToForm(text, autoSave = false) {
+    updateDetectedLanguageBadge(text);
     const parsed = parseVoiceTransaction(text);
 
     if (parsed.product) el.fieldProduct.value = parsed.product;
@@ -466,7 +554,6 @@
       const received = parseFloat(el.fieldReceived.value);
       const change = Number((received - bill).toFixed(2));
 
-      // Guard against duplicate triggers for the exact same utterance within 4 seconds
       const signature = `${product.toLowerCase()}|${bill}|${received}`;
       const nowMs = Date.now();
       if (signature === lastAutoSavedSignature && nowMs - lastAutoSavedTime < 4000) {
@@ -498,7 +585,6 @@
           `✅ Auto-Saved to Sheet: ${product} | Bill: ₹${bill} | Recv: ₹${received} | Change: ₹${change}`
         );
 
-        // Reset fields shortly after saving so the cashier is ready for the next customer
         setTimeout(() => {
           if (!el.editId.value) {
             clearEntryForm(false);
@@ -509,7 +595,7 @@
   }
 
   // =========================================================================
-  // 7. VALIDATION & CHANGE CALCULATION
+  // 8. VALIDATION & CHANGE CALCULATION
   // =========================================================================
   function recalculateChangeAndValidate() {
     const billRaw = el.fieldBill.value.trim();
@@ -557,7 +643,7 @@
   }
 
   // =========================================================================
-  // 8. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
+  // 9. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
   // =========================================================================
   function updateConnectionUI(connected, labelText) {
     el.cloudDot.className = `status-dot ${connected ? "online" : "offline"}`;
@@ -626,7 +712,7 @@
   }
 
   // =========================================================================
-  // 9. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
+  // 10. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
   // =========================================================================
   async function handleFormSubmit(e) {
     e.preventDefault();
@@ -695,6 +781,7 @@
     el.fieldChange.value = "";
     el.fieldChange.classList.remove("negative");
     el.transcriptInput.value = "";
+    updateDetectedLanguageBadge("");
     if (clearAlert) hideAlert();
   }
 
@@ -747,219 +834,4 @@
     const totalChange = filtered.reduce((sum, t) => sum + Number(t.change), 0);
 
     el.statCount.textContent = totalCount;
-    el.statSales.textContent = formatCurrency(totalSales);
-    el.statReceived.textContent = formatCurrency(totalReceived);
-    el.statChange.textContent = formatCurrency(totalChange);
-    el.runningTotalPill.textContent = `Running Total: ${formatCurrency(totalSales)}`;
-
-    el.txTbody.innerHTML = "";
-    if (filtered.length === 0) {
-      el.emptyState.classList.remove("hidden");
-      return;
-    }
-
-    el.emptyState.classList.add("hidden");
-
-    filtered.forEach((tx) => {
-      const tr = document.createElement("tr");
-      tr.innerHTML = `
-        <td>${escapeHTML(tx.date)}</td>
-        <td>${escapeHTML(tx.time)}</td>
-        <td><strong>${escapeHTML(tx.product)}</strong></td>
-        <td class="num">${formatCurrency(tx.bill)}</td>
-        <td class="num">${formatCurrency(tx.received)}</td>
-        <td class="num change-cell">${formatCurrency(tx.change)}</td>
-        <td class="actions-col">
-          <button type="button" class="row-btn" data-action="edit" data-id="${tx.id}" title="Edit">✏️</button>
-          <button type="button" class="row-btn" data-action="delete" data-id="${tx.id}" title="Delete">🗑️</button>
-        </td>
-      `;
-      el.txTbody.appendChild(tr);
-    });
-  }
-
-  function escapeHTML(str) {
-    return String(str)
-      .replace(/&/g, "&amp;")
-      .replace(/</g, "&lt;")
-      .replace(/>/g, "&gt;")
-      .replace(/"/g, "&quot;");
-  }
-
-  // =========================================================================
-  // 10. EXCEL EXPORT USING SHEETJS (XLSX)
-  // =========================================================================
-  function exportToExcel() {
-    if (typeof XLSX === "undefined") {
-      showAlert("error", "SheetJS library failed to load.");
-      return;
-    }
-
-    const targetDate = el.dateFilter.value || getTodayISO();
-    const rowsToExport = transactions.filter((t) => t.date === targetDate);
-
-    if (rowsToExport.length === 0) {
-      showAlert("warning", `No transactions found for ${targetDate} to export.`);
-      return;
-    }
-
-    const totalSales = rowsToExport.reduce((s, t) => s + Number(t.bill), 0);
-    const totalReceived = rowsToExport.reduce((s, t) => s + Number(t.received), 0);
-    const totalChange = rowsToExport.reduce((s, t) => s + Number(t.change), 0);
-
-    const sheetData = rowsToExport.map((t) => ({
-      Date: t.date,
-      Time: t.time,
-      Product: t.product,
-      "Bill Amount": Number(t.bill),
-      "Received Amount": Number(t.received),
-      Change: Number(t.change)
-    }));
-
-    sheetData.push({});
-    sheetData.push({
-      Date: "TOTALS",
-      Time: "",
-      Product: `Total Transactions: ${rowsToExport.length}`,
-      "Bill Amount": totalSales,
-      "Received Amount": totalReceived,
-      Change: totalChange
-    });
-
-    const worksheet = XLSX.utils.json_to_sheet(sheetData);
-    worksheet["!cols"] = [
-      { wch: 14 },
-      { wch: 12 },
-      { wch: 28 },
-      { wch: 15 },
-      { wch: 18 },
-      { wch: 14 }
-    ];
-
-    const workbook = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(workbook, worksheet, "Daily Cash Register");
-
-    const [yyyy, mm, dd] = targetDate.split("-");
-    const fileName = `MedicalShop_${dd}-${mm}-${yyyy}.xlsx`;
-
-    XLSX.writeFile(workbook, fileName);
-    showAlert("success", `Exported ${fileName}`);
-  }
-
-  // =========================================================================
-  // 11. EVENT LISTENERS & BOOTSTRAP
-  // =========================================================================
-  function bindEvents() {
-    el.voiceLang.addEventListener("change", () => {
-      if (recognition) {
-        recognition.lang = el.voiceLang.value;
-        // Restart active session cleanly with the newly selected language
-        if (isRecording) {
-          recognition.stop();
-        }
-      }
-    });
-
-    // Live parsing when typing manually; "Extract Values" triggers auto-save
-    el.transcriptInput.addEventListener("input", () => {
-      applyParsedSpeechToForm(el.transcriptInput.value, false);
-    });
-
-    el.reparseBtn.addEventListener("click", () => {
-      applyParsedSpeechToForm(el.transcriptInput.value, true);
-    });
-
-    [el.fieldBill, el.fieldReceived].forEach((input) => {
-      input.addEventListener("input", recalculateChangeAndValidate);
-    });
-
-    el.form.addEventListener("submit", handleFormSubmit);
-    el.clearFormBtn.addEventListener("click", () => clearEntryForm(true));
-
-    el.txTbody.addEventListener("click", (e) => {
-      const btn = e.target.closest("button[data-action]");
-      if (!btn) return;
-      const { action, id } = btn.dataset;
-      if (action === "edit") startEditTransaction(id);
-      if (action === "delete") deleteTransaction(id);
-    });
-
-    el.searchInput.addEventListener("input", renderLedgerAndDashboard);
-    el.dateFilter.addEventListener("change", renderLedgerAndDashboard);
-    el.todayBtn.addEventListener("click", () => {
-      el.dateFilter.value = getTodayISO();
-      renderLedgerAndDashboard();
-    });
-
-    el.exportExcelBtn.addEventListener("click", exportToExcel);
-    el.refreshBtn.addEventListener("click", fetchSheetTransactions);
-
-    // Dark Mode Toggle (in-memory only, no localStorage)
-    el.themeToggle.addEventListener("click", () => {
-      const isDark = document.body.classList.toggle("dark-mode");
-      el.themeToggle.textContent = isDark ? "☀️" : "🌙";
-    });
-
-    // Clear All Confirmation Modal
-    el.clearAllBtn.addEventListener("click", () => {
-      el.confirmModal.classList.remove("hidden");
-    });
-
-    el.cancelClearBtn.addEventListener("click", () => {
-      el.confirmModal.classList.add("hidden");
-    });
-
-    el.confirmClearBtn.addEventListener("click", async () => {
-      el.confirmModal.classList.add("hidden");
-      const ok = await sendSheetMutation({ action: "clearAll" });
-      if (ok) {
-        transactions = [];
-        renderLedgerAndDashboard();
-        showAlert("success", "All rows cleared from Google Drive Sheet.");
-      }
-    });
-
-    // Google Sheet URL Configuration Modal
-    el.sheetConfigBtn.addEventListener("click", () => {
-      el.scriptUrlInput.value = appsScriptUrl;
-      el.sheetModal.classList.remove("hidden");
-    });
-
-    el.closeSheetModal.addEventListener("click", () => {
-      el.sheetModal.classList.add("hidden");
-    });
-
-    el.connectSheetBtn.addEventListener("click", () => {
-      const url = el.scriptUrlInput.value.trim();
-      if (!url.startsWith("https://script.google.com/")) {
-        alert("Please enter a valid Google Apps Script Web App URL (https://script.google.com/...).");
-        return;
-      }
-      appsScriptUrl = url;
-
-      // Update URL query string so user can bookmark without localStorage
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set("api", url);
-      window.history.replaceState({}, "", nextUrl.toString());
-
-      el.bookmarkTip.classList.remove("hidden");
-      el.sheetModal.classList.add("hidden");
-      fetchSheetTransactions();
-    });
-  }
-
-  function init() {
-    startClock();
-    el.dateFilter.value = getTodayISO();
-    initSpeechRecognition();
-    bindEvents();
-
-    if (appsScriptUrl) {
-      fetchSheetTransactions();
-    } else {
-      renderLedgerAndDashboard();
-    }
-  }
-
-  init();
-})();
+    el.
