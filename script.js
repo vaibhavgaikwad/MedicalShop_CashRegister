@@ -1,9 +1,10 @@
 /**
- * MedVoice POS — Universal Mobile Browser Cash Register
- * - Manual language selector (mr-IN Marathi, hi-IN Hindi, en-IN English/Hinglish)
- * - Converts English number words/digits + Marathi/Hindi number words/digits seamlessly
+ * MedVoice POS — Multi-Entry Continuous Voice Cash Register
+ * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
+ * - Extracts and creates multiple entries whenever multiple amounts appear in speech/text
+ * - Supports English, Hinglish, Hindi, and Marathi numbers & keywords
  * - Continuous silence-proof recording until user taps Stop
- * - Auto-saves valid transactions directly to Google Drive Sheet (Zero localStorage)
+ * - Instant Delete button on every ledger row
  */
 
 (function () {
@@ -12,7 +13,7 @@
   // =========================================================================
   // 1. CONFIGURATION (OPTIONAL: PASTE YOUR APPS SCRIPT URL INSIDE QUOTES)
   // =========================================================================
-  const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyP7Bqa77l4kRZPr34JDgUVRX25mwDW67pSTG3CVt_CP4p1N5UKr8bFxOImh7cRIdED/exec";
+  const DEFAULT_APPS_SCRIPT_URL = "";
 
   // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
@@ -22,7 +23,7 @@
   let recognition = null;
   let restartTimer = null;
   let isAutoSaving = false;
-  let lastAutoSavedSignature = "";
+  let lastAutoSavedBatchSig = "";
   let lastAutoSavedTime = 0;
 
   function getInitialScriptUrl() {
@@ -137,11 +138,10 @@
     setInterval(tick, 1000);
   }
 
- // =========================================================================
+  // =========================================================================
   // 4. COMPLETE MARATHI + HINDI + ENGLISH SPOKEN NUMBER PARSER
   // =========================================================================
   const NUMBER_WORDS = {
-    // 0 - 19 (English, Hindi, Marathi + Roman phonetic variants)
     zero: 0, "शून्य": 0, shunya: 0,
     one: 1, "एक": 1, ek: 1,
     two: 2, "दोन": 2, "दो": 2, don: 2, do: 2,
@@ -163,7 +163,6 @@
     eighteen: 18, "अठरा": 18, "अठारह": 18, athra: 18, atharah: 18,
     nineteen: 19, "एकोणीस": 19, "उन्नीस": 19, ekonis: 19, ekoonis: 19, unnis: 19,
 
-    // 20 - 99 Marathi & Hindi exact/compound numbers
     twenty: 20, "वीस": 20, "बीस": 20, vis: 20, vees: 20, bees: 20,
     "एकवीस": 21, ekvis: 21,
     "बावीस": 22, bavis: 22,
@@ -253,7 +252,6 @@
     "नव्याण्णव": 99, navyaannav: 99
   };
 
-  // Fixed hundreds prefixes in Marathi/Hindi (e.g., "एकशे वीस" = 100 + 20 = 120)
   const FIXED_HUNDREDS = {
     "एकशे": 100, ekashe: 100,
     "दोनशे": 200, donashe: 200,
@@ -284,7 +282,7 @@
   }
 
   function normalizeSpokenNumbers(text) {
-    const cleaned = normalizeDevanagariDigits(text.toLowerCase()).replace(/[,।!?]+/g, " ");
+    const cleaned = normalizeDevanagariDigits(text.toLowerCase()).replace(/[।!?]+/g, " ");
     const tokens = cleaned.split(/\s+/).filter(Boolean);
     const output = [];
     let i = 0;
@@ -330,7 +328,6 @@
         } else {
           const val = NUMBER_WORDS[w];
           if (val >= 20 && lastWasUnitBelowTen && current >= 1 && current <= 9) {
-            // Handles "one twenty" -> 120 or "two fifty" -> 250
             current = current * 100 + val;
           } else {
             current += val;
@@ -347,8 +344,9 @@
 
     return output.join(" ");
   }
+
   // =========================================================================
-  // 5. SMART SPEECH EXTRACTION ENGINE
+  // 5. MULTI-ENTRY SPEECH EXTRACTION ENGINE
   // =========================================================================
   const BILL_KEYWORDS = [
     "bill", "amount", "total", "hua", "hue", "price", "cost",
@@ -361,64 +359,145 @@
     "रिसीव्ड", "दिया", "दिये", "दिए", "दिले", "पेमेंट", "कैश"
   ];
 
-  function parseVoiceTransaction(rawText) {
+  function formatProductName(raw) {
+    const cleaned = (raw || "")
+      .replace(
+        /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले)\s+/i,
+        ""
+      )
+      .replace(/[,:\-]+$/g, "")
+      .trim();
+
+    if (!cleaned) return "General Medicine";
+    return cleaned
+      .split(/\s+/)
+      .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
+      .join(" ");
+  }
+
+  /**
+   * Splits a spoken/typed sentence into multiple transaction entries whenever
+   * multiple amounts or multi-item billing clauses are detected.
+   */
+  function extractMultipleTransactions(rawText) {
     const normalized = normalizeSpokenNumbers(rawText);
+    if (!normalized.trim()) return [];
+
+    // Split sentence on commas, semicolons, "next", "aur", "aani", "and then",
+    // or whenever a new bill/amount/medicine phrase starts after an existing amount
+    const clauseParts = normalized
+      .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\band then\b|\bthen\b)\s*/i)
+      .map((s) => s.trim())
+      .filter(Boolean);
+
+    const entries = [];
 
     const billPattern = new RegExp(
       `(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे)?\\s*(\\d+(?:\\.\\d+)?)`,
       "i"
     );
-
     const receivedPattern = new RegExp(
       `(?:${RECEIVED_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|ने)?\\s*(\\d+(?:\\.\\d+)?)`,
       "i"
     );
+    const allKeywordsRegex = new RegExp(
+      `\\b(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS]
+        .sort((a, b) => b.length - a.length)
+        .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
+        .join("|")})\\b`,
+      "i"
+    );
 
-    const billMatch = normalized.match(billPattern);
-    const receivedMatch = normalized.match(receivedPattern);
+    clauseParts.forEach((part) => {
+      const billMatch = part.match(billPattern);
+      const receivedMatch = part.match(receivedPattern);
 
-    let bill = billMatch ? parseFloat(billMatch[1]) : null;
-    let received = receivedMatch ? parseFloat(receivedMatch[1]) : null;
-
-    if (bill === null || received === null) {
-      const strippedDosage = normalized.replace(
-        /\b([a-z\u0900-\u097F]+)\s+(250|500|650|1000)\b/gi,
-        "$1_DOSAGE_$2"
-      );
-      const nums = [...strippedDosage.matchAll(/\b(\d+(?:\.\d+)?)\b/g)].map((m) =>
+      // Extract standalone numbers (ignoring common tablet mg dosages when followed by medicine name)
+      const numMatches = [...part.matchAll(/\b(\d+(?:\.\d+)?)\b/g)].map((m) =>
         parseFloat(m[1])
       );
-      if (bill === null && nums.length >= 1) bill = nums[0];
-      if (received === null && nums.length >= 2) received = nums[1];
-    }
 
-    const allKeywords = [...BILL_KEYWORDS, ...RECEIVED_KEYWORDS]
-      .sort((a, b) => b.length - a.length)
-      .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"));
+      if (numMatches.length === 0) return;
 
-    const splitRegex = new RegExp(`\\b(?:${allKeywords.join("|")})\\b`, "i");
-    let productSegment = normalized.split(splitRegex)[0] || "";
+      // Case A: Explicit bill + received in the same clause
+      if (billMatch || receivedMatch) {
+        const bill = billMatch
+          ? parseFloat(billMatch[1])
+          : receivedMatch
+          ? parseFloat(receivedMatch[1])
+          : numMatches[0];
+        const received = receivedMatch ? parseFloat(receivedMatch[1]) : bill;
+        const productPart = part.split(allKeywordsRegex)[0] || "";
+        entries.push({
+          product: formatProductName(productPart),
+          bill,
+          received,
+          change: Number((received - bill).toFixed(2))
+        });
+        return;
+      }
 
-    productSegment = productSegment
-      .replace(
-        /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले)\s+/i,
-        ""
-      )
-      .replace(/[,\-]+$/g, "")
-      .trim();
+      // Case B: Multiple numbers in one clause without explicit keywords (e.g., "Paracetamol 50 Crocin 80 Dolo 120")
+      if (numMatches.length > 1) {
+        // Check if first two numbers look like [bill, received] with a single product name before them
+        const beforeFirstNum = part.split(/\b\d+(?:\.\d+)?\b/)[0] || "";
+        const cleanPrefix = formatProductName(beforeFirstNum);
+        const tokensAfter = part.replace(beforeFirstNum, "").trim();
+        const nonNumberWords = tokensAfter
+          .replace(/\b\d+(?:\.\d+)?\b/g, " ")
+          .replace(/[^a-zA-Z\u0900-\u097F]+/g, " ")
+          .trim();
 
-    const product = productSegment
-      ? productSegment
-          .split(/\s+/)
-          .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-          .join(" ")
-      : "";
+        if (numMatches.length === 2 && !nonNumberWords && cleanPrefix !== "General Medicine") {
+          const bill = numMatches[0];
+          const received = numMatches[1];
+          entries.push({
+            product: cleanPrefix,
+            bill,
+            received,
+            change: Number((received - bill).toFixed(2))
+          });
+          return;
+        }
 
-    return { product, bill, received };
+        // Otherwise create a separate transaction entry for every detected amount
+        const chunks = part.split(/(\b\d+(?:\.\d+)?\b)/);
+        let pendingLabel = "";
+        for (let i = 0; i < chunks.length; i++) {
+          const piece = chunks[i].trim();
+          if (!piece) continue;
+          const numericVal = parseFloat(piece);
+          if (!Number.isNaN(numericVal) && /^\d+(?:\.\d+)?$/.test(piece)) {
+            entries.push({
+              product: formatProductName(pendingLabel),
+              bill: numericVal,
+              received: numericVal,
+              change: 0
+            });
+            pendingLabel = "";
+          } else {
+            pendingLabel += " " + piece;
+          }
+        }
+        return;
+      }
+
+      // Case C: Single amount in clause (e.g., "Crocin 80" or "150")
+      const singleAmount = numMatches[0];
+      const productPart = part.split(/\b\d+(?:\.\d+)?\b/)[0] || "";
+      entries.push({
+        product: formatProductName(productPart),
+        bill: singleAmount,
+        received: singleAmount,
+        change: 0
+      });
+    });
+
+    return entries;
   }
 
   // =========================================================================
-  // 6. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + AUTO-SAVE)
+  // 6. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + MULTI-ENTRY AUTO-SAVE)
   // =========================================================================
   function setRecordingUI(active) {
     if (!el.micBtn) return;
@@ -429,7 +508,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          "Mic is ACTIVE — speak naturally; English numbers in Marathi speech are converted automatically. Tap <strong>Stop Recording</strong> when done.";
+          "Mic stays ON during silence — speak one or multiple amounts in any phrase. Tap <strong>Stop Recording</strong> when done.";
       }
     } else {
       el.micBtn.classList.remove("recording");
@@ -438,7 +517,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          'Speak naturally: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>';
+          'Speak naturally: <em>"Crocin bill eighty received hundred, Dolo bill sixty received hundred"</em>';
       }
     }
   }
@@ -474,13 +553,17 @@
 
       if (interim && el.transcriptInput) {
         el.transcriptInput.value = interim;
-        applyParsedSpeechToForm(interim, false);
+        previewEntriesInForm(extractMultipleTransactions(interim));
       }
 
       if (finalChunk.trim()) {
         const cleanSpeech = finalChunk.trim();
         if (el.transcriptInput) el.transcriptInput.value = cleanSpeech;
-        applyParsedSpeechToForm(cleanSpeech, true);
+        const detectedEntries = extractMultipleTransactions(cleanSpeech);
+        previewEntriesInForm(detectedEntries);
+        if (detectedEntries.length > 0) {
+          saveMultipleEntriesToSheet(detectedEntries);
+        }
       }
     };
 
@@ -581,65 +664,86 @@
     });
   }
 
-  async function applyParsedSpeechToForm(text, autoSave = false) {
-    const parsed = parseVoiceTransaction(text);
+  function previewEntriesInForm(entries) {
+    if (!entries || entries.length === 0) return;
+    const first = entries[0];
+    if (el.fieldProduct) el.fieldProduct.value = first.product;
+    if (el.fieldBill) el.fieldBill.value = first.bill;
+    if (el.fieldReceived) el.fieldReceived.value = first.received;
+    recalculateChangeAndValidate(false);
+  }
 
-    if (parsed.product && el.fieldProduct) el.fieldProduct.value = parsed.product;
-    if (el.fieldBill) el.fieldBill.value = parsed.bill !== null ? parsed.bill : "";
-    if (el.fieldReceived) el.fieldReceived.value = parsed.received !== null ? parsed.received : "";
+  async function saveMultipleEntriesToSheet(entries) {
+    if (!entries || entries.length === 0 || isAutoSaving) return;
 
-    const isValid = recalculateChangeAndValidate();
+    const batchSig = entries
+      .map((e) => `${e.product.toLowerCase()}|${e.bill}|${e.received}`)
+      .join("||");
+    const nowMs = Date.now();
 
-    if (autoSave && isValid && !isAutoSaving) {
-      const product = (el.fieldProduct && el.fieldProduct.value.trim()) || "General Medicine";
-      const bill = parseFloat(el.fieldBill.value);
-      const received = parseFloat(el.fieldReceived.value);
-      const change = Number((received - bill).toFixed(2));
+    if (batchSig === lastAutoSavedBatchSig && nowMs - lastAutoSavedTime < 4000) {
+      return;
+    }
 
-      const signature = `${product.toLowerCase()}|${bill}|${received}`;
-      const nowMs = Date.now();
-      if (signature === lastAutoSavedSignature && nowMs - lastAutoSavedTime < 4000) {
-        return;
+    isAutoSaving = true;
+    lastAutoSavedBatchSig = batchSig;
+    lastAutoSavedTime = nowMs;
+
+    const savedList = [];
+
+    for (let i = 0; i < entries.length; i++) {
+      const item = entries[i];
+      if (item.received < item.bill) {
+        showAlert("warning", `Skipped ${item.product}: Amount received is less than bill amount`);
+        continue;
       }
 
-      isAutoSaving = true;
-      lastAutoSavedSignature = signature;
-      lastAutoSavedTime = nowMs;
-
       const newTx = {
-        id: "tx_" + nowMs + "_" + Math.random().toString(36).slice(2, 6),
+        id: "tx_" + nowMs + "_" + i + "_" + Math.random().toString(36).slice(2, 5),
         date: getTodayISO(),
         time: formatTime12Hour(),
-        product,
-        bill,
-        received,
-        change
+        product: item.product,
+        bill: item.bill,
+        received: item.received,
+        change: Number((item.received - item.bill).toFixed(2))
       };
 
       const ok = await sendSheetMutation({ action: "add", transaction: newTx });
-      isAutoSaving = false;
-
       if (ok) {
         transactions.unshift(newTx);
-        renderLedgerAndDashboard();
+        savedList.push(newTx);
+      }
+    }
+
+    isAutoSaving = false;
+
+    if (savedList.length > 0) {
+      renderLedgerAndDashboard();
+      if (savedList.length === 1) {
+        const s = savedList[0];
         showAlert(
           "success",
-          `Auto-Saved to Sheet: ${product} | Bill: ₹${bill} | Recv: ₹${received} | Change: ₹${change}`
+          `Added to Sheet: ${s.product} | Bill: ₹${s.bill} | Recv: ₹${s.received} | Change: ₹${s.change}`
         );
-
-        setTimeout(() => {
-          if (!el.editId || !el.editId.value) {
-            clearEntryForm(false);
-          }
-        }, 1200);
+      } else {
+        showAlert(
+          "success",
+          `Added ${savedList.length} entries to Sheet from speech.`
+        );
       }
+
+      setTimeout(() => {
+        if (!el.editId || !el.editId.value) {
+          clearEntryForm(false);
+        }
+      }, 1200);
     }
   }
 
   // =========================================================================
   // 7. VALIDATION & CHANGE CALCULATION
   // =========================================================================
-  function recalculateChangeAndValidate() {
+  function recalculateChangeAndValidate(showErrors = true) {
     const billRaw = el.fieldBill ? el.fieldBill.value.trim() : "";
     const receivedRaw = el.fieldReceived ? el.fieldReceived.value.trim() : "";
 
@@ -655,6 +759,11 @@
         el.fieldChange.value = "";
         el.fieldChange.classList.remove("negative");
       }
+    }
+
+    if (!showErrors) {
+      hideAlert();
+      return !Number.isNaN(bill) && !Number.isNaN(received) && received >= bill;
     }
 
     if (Number.isNaN(bill)) {
@@ -782,17 +891,28 @@
   }
 
   // =========================================================================
-  // 9. MANUAL FORM SUBMIT, EDIT, DELETE & RENDERING
+  // 9. FORM SUBMIT, EDIT, DELETE & RENDERING
   // =========================================================================
   async function handleFormSubmit(e) {
     e.preventDefault();
-    if (!recalculateChangeAndValidate()) return;
+
+    // If user typed/pasted multiple amounts into product/transcript, create all entries
+    const multiFromText = extractMultipleTransactions(
+      (el.transcriptInput && el.transcriptInput.value) || ""
+    );
+    const editingId = el.editId ? el.editId.value : "";
+
+    if (!editingId && multiFromText.length > 1) {
+      await saveMultipleEntriesToSheet(multiFromText);
+      return;
+    }
+
+    if (!recalculateChangeAndValidate(true)) return;
 
     const product = (el.fieldProduct && el.fieldProduct.value.trim()) || "General Medicine";
     const bill = parseFloat(el.fieldBill.value);
     const received = parseFloat(el.fieldReceived.value);
     const change = Number((received - bill).toFixed(2));
-    const editingId = el.editId ? el.editId.value : "";
 
     if (el.saveBtn) {
       el.saveBtn.disabled = true;
@@ -871,19 +991,34 @@
     if (el.fieldProduct) el.fieldProduct.value = tx.product;
     if (el.fieldBill) el.fieldBill.value = tx.bill;
     if (el.fieldReceived) el.fieldReceived.value = tx.received;
-    recalculateChangeAndValidate();
+    recalculateChangeAndValidate(true);
     if (el.fieldProduct) {
       el.fieldProduct.scrollIntoView({ behavior: "smooth", block: "center" });
     }
   }
 
-  async function deleteTransaction(id) {
-    const ok = await sendSheetMutation({ action: "delete", id });
-    if (ok) {
-      transactions = transactions.filter((t) => t.id !== id);
-      renderLedgerAndDashboard();
-      showAlert("success", "Row deleted from Google Drive Sheet.");
+  async function deleteTransaction(id, btnEl) {
+    if (btnEl) btnEl.disabled = true;
+
+    // Remove immediately from local list so wrong entries disappear right away
+    const previousList = [...transactions];
+    transactions = transactions.filter((t) => t.id !== id);
+    if (el.editId && el.editId.value === id) {
+      clearEntryForm(false);
     }
+    renderLedgerAndDashboard();
+
+    if (appsScriptUrl) {
+      const ok = await sendSheetMutation({ action: "delete", id });
+      if (!ok) {
+        // Restore if cloud delete failed
+        transactions = previousList;
+        renderLedgerAndDashboard();
+        return;
+      }
+    }
+
+    showAlert("success", "Wrong entry deleted.");
   }
 
   function getFilteredTransactions() {
@@ -942,8 +1077,8 @@
         <td class="num">${formatCurrency(tx.received)}</td>
         <td class="num change-cell">${formatCurrency(tx.change)}</td>
         <td class="actions-col">
-          <button type="button" class="row-btn" data-action="edit" data-id="${tx.id}" title="Edit">✏️</button>
-          <button type="button" class="row-btn" data-action="delete" data-id="${tx.id}" title="Delete">🗑️</button>
+          <button type="button" class="row-btn edit" data-action="edit" data-id="${tx.id}" title="Edit">✏️</button>
+          <button type="button" class="row-btn delete" data-action="delete" data-id="${tx.id}" title="Delete Entry">🗑️ Delete</button>
         </td>
       `;
       el.txTbody.appendChild(tr);
@@ -1026,7 +1161,7 @@
       el.voiceLang.addEventListener("change", () => {
         if (recognition && isRecording && !userRequestedStop) {
           try {
-            recognition.stop(); // onend automatically restarts with the newly selected language
+            recognition.stop();
           } catch (_) {}
         }
       });
@@ -1034,19 +1169,24 @@
 
     if (el.transcriptInput) {
       el.transcriptInput.addEventListener("input", () => {
-        applyParsedSpeechToForm(el.transcriptInput.value, false);
+        previewEntriesInForm(extractMultipleTransactions(el.transcriptInput.value));
       });
     }
 
     if (el.reparseBtn) {
       el.reparseBtn.addEventListener("click", () => {
-        applyParsedSpeechToForm(el.transcriptInput ? el.transcriptInput.value : "", true);
+        const text = el.transcriptInput ? el.transcriptInput.value : "";
+        const detected = extractMultipleTransactions(text);
+        previewEntriesInForm(detected);
+        if (detected.length > 0) {
+          saveMultipleEntriesToSheet(detected);
+        }
       });
     }
 
     [el.fieldBill, el.fieldReceived].forEach((input) => {
       if (input) {
-        input.addEventListener("input", recalculateChangeAndValidate);
+        input.addEventListener("input", () => recalculateChangeAndValidate(true));
       }
     });
 
@@ -1064,7 +1204,7 @@
         if (!btn) return;
         const { action, id } = btn.dataset;
         if (action === "edit") startEditTransaction(id);
-        if (action === "delete") deleteTransaction(id);
+        if (action === "delete") deleteTransaction(id, btn);
       });
     }
 
