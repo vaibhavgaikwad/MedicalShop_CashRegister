@@ -1,17 +1,17 @@
 /**
- * MedVoice POS — Sequential One-by-One Voice Cash Register
- * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
- * - Processes multiple detected amounts one by one through the Transaction Entry card
- * - Supports English, Hinglish, Hindi, and Marathi numbers & keywords
- * - Continuous silence-proof recording until user taps Stop
- * - Instant Delete button on every ledger row
+ * MedVoice POS — Standalone Voice Cash Register (In-Memory Transactional History)
+ * - Works immediately without connecting a Google Sheet (optional sync if connected later)
+ * - Zero localStorage
+ * - Processes multiple detected amounts one by one through Transaction Entry into the Ledger
+ * - Supports Marathi, Hindi, and English numbers & keywords
+ * - Instant Edit & Delete buttons on every ledger row + SheetJS (.xlsx) export
  */
 
 (function () {
   "use strict";
 
   // =========================================================================
-  // 1. CONFIGURATION (OPTIONAL: PASTE YOUR APPS SCRIPT URL INSIDE QUOTES)
+  // 1. CONFIGURATION (LEAVE BLANK TO RUN WITHOUT GOOGLE SHEET CONNECTION)
   // =========================================================================
   const DEFAULT_APPS_SCRIPT_URL = "";
 
@@ -25,8 +25,8 @@
   let userRequestedStop = false;
   let recognition = null;
   let restartTimer = null;
-  let lastQueuedSpeech = "";
-  let lastQueuedTime = 0;
+  let lastFinalText = "";
+  let lastFinalTime = 0;
 
   function getInitialScriptUrl() {
     try {
@@ -141,9 +141,25 @@
   }
 
   // =========================================================================
-  // 4. COMPLETE MARATHI + HINDI + ENGLISH SPOKEN NUMBER PARSER
+  // 4. DEEP MARATHI + HINDI + ENGLISH NUMBER CONVERTER
   // =========================================================================
-  const NUMBER_WORDS = {
+  const EXACT_NUMBERS = {
+    "सव्वाशे": 125, savvashe: 125,
+    "दीडशे": 150, didshe: 150, deedshe: 150,
+    "पावणेदोनशे": 175, pavnedonshe: 175,
+    "सव्वादोनशे": 225, savvadonshe: 225,
+    "अडीचशे": 250, adichshe: 250,
+    "पावणेतीनशे": 275, pavnetinshe: 275,
+    "सव्वातीनशे": 325, savvatinshe: 325,
+    "साडेतीनशे": 350, sadetinshe: 350,
+    "पावणेचारशे": 375,
+    "सव्वाचारशे": 425,
+    "साडेचारशे": 450, sadecharshe: 450,
+    "पावणेपाचशे": 475,
+    "सव्वापाचशे": 525,
+    "साडेपाचशे": 550, sadepanchashe: 550,
+    "दीड": 1.5, "अडीच": 2.5, "सव्वा": 1.25,
+
     zero: 0, "शून्य": 0, shunya: 0,
     one: 1, "एक": 1, ek: 1,
     two: 2, "दोन": 2, "दो": 2, don: 2, do: 2,
@@ -274,9 +290,36 @@
     return str.replace(/[०-९]/g, (d) => String(devDigits.indexOf(d)));
   }
 
+  function preprocessMarathiText(raw) {
+    let text = normalizeDevanagariDigits(raw.toLowerCase());
+    text = text.replace(/[।!?]+/g, " ");
+
+    text = text.replace(/(\d+(?:\.\d+)?)([a-z\u0900-\u097F]+)/gi, "$1 $2");
+    text = text.replace(/([a-z\u0900-\u097F]+)(\d+(?:\.\d+)?)/gi, "$1 $2");
+
+    const hundredKeys = Object.keys(FIXED_HUNDREDS).sort((a, b) => b.length - a.length);
+    const joinedHundredRegex = new RegExp(`(${hundredKeys.join("|")})([a-z\\u0900-\\u097F]+)`, "gi");
+    text = text.replace(joinedHundredRegex, "$1 $2");
+
+    const allNumKeys = [
+      ...Object.keys(EXACT_NUMBERS),
+      ...Object.keys(FIXED_HUNDREDS),
+      ...HUNDRED_TOKENS,
+      ...THOUSAND_TOKENS
+    ].sort((a, b) => b.length - a.length);
+
+    const suffixRegex = new RegExp(
+      `(^|\\s)(${allNumKeys.join("|")})(?:ला|चे|चा|ची|ने|मध्ये|रुपये|रु)(?=\\s|$)`,
+      "gi"
+    );
+    text = text.replace(suffixRegex, "$1$2");
+
+    return text;
+  }
+
   function isNumberToken(token) {
     return (
-      Object.prototype.hasOwnProperty.call(NUMBER_WORDS, token) ||
+      Object.prototype.hasOwnProperty.call(EXACT_NUMBERS, token) ||
       Object.prototype.hasOwnProperty.call(FIXED_HUNDREDS, token) ||
       HUNDRED_TOKENS.has(token) ||
       THOUSAND_TOKENS.has(token)
@@ -284,7 +327,7 @@
   }
 
   function normalizeSpokenNumbers(text) {
-    const cleaned = normalizeDevanagariDigits(text.toLowerCase()).replace(/[।!?]+/g, " ");
+    const cleaned = preprocessMarathiText(text);
     const tokens = cleaned.split(/\s+/).filter(Boolean);
     const output = [];
     let i = 0;
@@ -328,8 +371,8 @@
           current = 0;
           lastWasUnitBelowTen = false;
         } else {
-          const val = NUMBER_WORDS[w];
-          if (val >= 20 && lastWasUnitBelowTen && current >= 1 && current <= 9) {
+          const val = EXACT_NUMBERS[w];
+          if (val >= 20 && val < 100 && lastWasUnitBelowTen && current >= 1 && current <= 9) {
             current = current * 100 + val;
           } else {
             current += val;
@@ -352,19 +395,19 @@
   // =========================================================================
   const BILL_KEYWORDS = [
     "bill", "amount", "total", "hua", "hue", "price", "cost",
-    "बिल", "अमाउंट", "टोटल", "हुआ", "हुए", "कीमत", "झाले", "रुपये"
+    "बिल", "अमाउंट", "टोटल", "हुआ", "हुए", "कीमत", "झाले", "झाला", "रुपये"
   ];
 
   const RECEIVED_KEYWORDS = [
     "customer gave", "customer paid", "customer ne diye", "customer ne diya",
     "received", "paid", "gave", "diya", "diye", "payment", "cash",
-    "रिसीव्ड", "दिया", "दिये", "दिए", "दिले", "पेमेंट", "कैश"
+    "रिसीव्ड", "दिया", "दिये", "दिए", "दिले", "दिला", "पेमेंट", "कैश"
   ];
 
   function formatProductName(raw) {
     const cleaned = (raw || "")
       .replace(
-        /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले)\s+/i,
+        /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i,
         ""
       )
       .replace(/[,:\-]+$/g, "")
@@ -382,14 +425,14 @@
     if (!normalized.trim()) return [];
 
     const clauseParts = normalized
-      .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\band then\b|\bthen\b)\s*/i)
+      .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\bआणि\b|\band then\b|\bthen\b)\s*/i)
       .map((s) => s.trim())
       .filter(Boolean);
 
     const entries = [];
 
     const billPattern = new RegExp(
-      `(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे)?\\s*(\\d+(?:\\.\\d+)?)`,
+      `(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे|ला)?\\s*(\\d+(?:\\.\\d+)?)`,
       "i"
     );
     const receivedPattern = new RegExp(
@@ -397,10 +440,10 @@
       "i"
     );
     const allKeywordsRegex = new RegExp(
-      `\\b(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS]
+      `(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS]
         .sort((a, b) => b.length - a.length)
         .map((k) => k.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"))
-        .join("|")})\\b`,
+        .join("|")})`,
       "i"
     );
 
@@ -486,7 +529,7 @@
   }
 
   // =========================================================================
-  // 6. ONE-BY-ONE TRANSACTION ENTRY QUEUE & CONTINUOUS VOICE RECORDING
+  // 6. ONE-BY-ONE ENTRY QUEUE & CONTINUOUS VOICE RECORDER
   // =========================================================================
   function populateEntryCard(item, stepIndex, totalSteps) {
     if (el.editId) el.editId.value = "";
@@ -504,16 +547,6 @@
 
   function enqueueEntriesOneByOne(entries) {
     if (!entries || entries.length === 0) return;
-
-    const sig = entries
-      .map((e) => `${e.product.toLowerCase()}|${e.bill}|${e.received}`)
-      .join("||");
-    const nowMs = Date.now();
-    if (sig === lastQueuedSpeech && nowMs - lastQueuedTime < 3500) {
-      return;
-    }
-    lastQueuedSpeech = sig;
-    lastQueuedTime = nowMs;
 
     entryQueue = entryQueue.concat(entries);
     queueTotalCount = entryQueue.length;
@@ -535,7 +568,7 @@
     const currentItem = entryQueue.shift();
     const currentStep = queueTotalCount - entryQueue.length;
 
-    // Show this entry inside the Transaction Entry card
+    // 1. Show this entry inside the Transaction Entry card
     populateEntryCard(currentItem, currentStep, queueTotalCount);
 
     if (currentItem.received < currentItem.bill) {
@@ -543,10 +576,11 @@
         "warning",
         `Entry ${currentStep}: Amount received is less than bill amount (${currentItem.product})`
       );
-      setTimeout(processNextQueuedEntry, 1100);
+      setTimeout(processNextQueuedEntry, 900);
       return;
     }
 
+    // 2. Add directly to Transactional History (in-memory ledger)
     const newTx = {
       id: "tx_" + Date.now() + "_" + currentStep + "_" + Math.random().toString(36).slice(2, 5),
       date: getTodayISO(),
@@ -557,17 +591,20 @@
       change: Number((currentItem.received - currentItem.bill).toFixed(2))
     };
 
-    const ok = await sendSheetMutation({ action: "add", transaction: newTx });
-    if (ok) {
-      transactions.unshift(newTx);
-      renderLedgerAndDashboard();
-      showAlert(
-        "success",
-        `Entry ${currentStep} added: ${newTx.product} | Bill: ₹${newTx.bill} | Recv: ₹${newTx.received} | Change: ₹${newTx.change}`
-      );
+    transactions.unshift(newTx);
+    renderLedgerAndDashboard();
+
+    // Optional background sync only if user explicitly connected a Sheet URL
+    if (appsScriptUrl) {
+      sendSheetMutation({ action: "add", transaction: newTx });
     }
 
-    // Brief pause so the cashier sees each entry in Transaction Entry before the next loads
+    showAlert(
+      "success",
+      `Added to History (${currentStep}): ${newTx.product} | Bill: ₹${newTx.bill} | Recv: ₹${newTx.received} | Change: ₹${newTx.change}`
+    );
+
+    // 3. Advance to next detected amount after brief visual confirmation
     setTimeout(() => {
       if (entryQueue.length > 0) {
         processNextQueuedEntry();
@@ -578,7 +615,7 @@
           clearEntryForm(false);
         }
       }
-    }, 1100);
+    }, 850);
   }
 
   function setRecordingUI(active) {
@@ -590,7 +627,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          "Mic stays ON during silence — detected amounts enter Transaction Entry one by one. Tap <strong>Stop Recording</strong> when done.";
+          "Listening continuously — detected amounts enter Transaction Entry one by one and save to Transactional History. Tap <strong>Stop Recording</strong> when done.";
       }
     } else {
       el.micBtn.classList.remove("recording");
@@ -604,49 +641,48 @@
     }
   }
 
-  function createRecognitionInstance() {
+  function createRecognitionInstance(localeOverride) {
     const SpeechRecognition =
       window.SpeechRecognition || window.webkitSpeechRecognition;
     if (!SpeechRecognition) return null;
 
     const rec = new SpeechRecognition();
-    rec.continuous = true;
+    rec.continuous = false;
     rec.interimResults = true;
     rec.maxAlternatives = 1;
-    rec.lang = getSelectedLocale();
+    rec.lang = localeOverride || getSelectedLocale();
+
+    let turnFinalTranscript = "";
 
     rec.onstart = () => {
       isRecording = true;
+      turnFinalTranscript = "";
       setRecordingUI(true);
     };
 
     rec.onresult = (event) => {
       let interim = "";
-      let finalChunk = "";
+      let finalPiece = "";
 
       for (let i = event.resultIndex; i < event.results.length; i++) {
         const piece = event.results[i][0].transcript;
         if (event.results[i].isFinal) {
-          finalChunk += piece;
+          finalPiece += piece;
         } else {
           interim += piece;
         }
       }
 
-      if (interim && el.transcriptInput) {
-        el.transcriptInput.value = interim;
-        const liveEntries = extractMultipleTransactions(interim);
-        if (liveEntries.length > 0 && !isProcessingQueue) {
-          populateEntryCard(liveEntries[0], 1, liveEntries.length);
-        }
+      if (finalPiece) {
+        turnFinalTranscript += " " + finalPiece;
       }
 
-      if (finalChunk.trim()) {
-        const cleanSpeech = finalChunk.trim();
-        if (el.transcriptInput) el.transcriptInput.value = cleanSpeech;
-        const detectedEntries = extractMultipleTransactions(cleanSpeech);
-        if (detectedEntries.length > 0) {
-          enqueueEntriesOneByOne(detectedEntries);
+      const displaySpeech = (turnFinalTranscript || interim).trim();
+      if (displaySpeech && el.transcriptInput) {
+        el.transcriptInput.value = displaySpeech;
+        const liveEntries = extractMultipleTransactions(displaySpeech);
+        if (liveEntries.length > 0 && !isProcessingQueue) {
+          populateEntryCard(liveEntries[0], 1, liveEntries.length);
         }
       }
     };
@@ -657,6 +693,11 @@
         event.error === "aborted" ||
         event.error === "network"
       ) {
+        return;
+      }
+
+      if (event.error === "language-not-supported" && rec.lang === "mr-IN") {
+        if (el.voiceLang) el.voiceLang.value = "hi-IN";
         return;
       }
 
@@ -672,6 +713,19 @@
     };
 
     rec.onend = () => {
+      const cleanTurn = turnFinalTranscript.trim();
+      if (cleanTurn) {
+        const nowMs = Date.now();
+        if (cleanTurn !== lastFinalText || nowMs - lastFinalTime > 3000) {
+          lastFinalText = cleanTurn;
+          lastFinalTime = nowMs;
+          const detectedEntries = extractMultipleTransactions(cleanTurn);
+          if (detectedEntries.length > 0) {
+            enqueueEntriesOneByOne(detectedEntries);
+          }
+        }
+      }
+
       if (!userRequestedStop) {
         clearTimeout(restartTimer);
         restartTimer = setTimeout(() => {
@@ -687,9 +741,9 @@
                   if (recognition) recognition.start();
                 } catch (__) {}
               }
-            }, 500);
+            }, 400);
           }
-        }, 250);
+        }, 180);
       } else {
         isRecording = false;
         setRecordingUI(false);
@@ -806,7 +860,7 @@
   }
 
   // =========================================================================
-  // 8. GOOGLE DRIVE SHEET CLOUD API (ZERO LOCALSTORAGE)
+  // 8. OPTIONAL GOOGLE SHEET SYNC (NON-BLOCKING)
   // =========================================================================
   function updateConnectionUI(connected, labelText) {
     if (el.cloudDot) {
@@ -819,10 +873,13 @@
 
   async function fetchSheetTransactions() {
     if (!appsScriptUrl) {
-      updateConnectionUI(false, "Connect Drive Sheet");
+      updateConnectionUI(false, "Sheet Sync: Optional");
+      if (el.syncIndicator) {
+        el.syncIndicator.textContent = "📋 Local Session Ledger Mode";
+      }
       if (el.emptyState) {
         el.emptyState.textContent =
-          "Tap 'Connect Drive Sheet' at the top to link your Google Sheet.";
+          "Speak or enter a transaction above to add it to Transactional History.";
       }
       renderLedgerAndDashboard();
       return;
@@ -843,9 +900,6 @@
         if (el.syncIndicator) {
           el.syncIndicator.textContent = "Auto-Syncing to Google Drive";
         }
-        if (el.emptyState) {
-          el.emptyState.textContent = "No transactions recorded for this date/filter.";
-        }
         renderLedgerAndDashboard();
       } else {
         throw new Error(data.message || "Unexpected response from Google Sheet");
@@ -853,26 +907,12 @@
     } catch (err) {
       console.error(err);
       updateConnectionUI(false, "Sheet Sync Error");
-      if (el.syncIndicator) {
-        el.syncIndicator.textContent = "Connection Failed";
-      }
-      showAlert(
-        "error",
-        "Could not load Google Sheet. Verify your Apps Script Web App URL & 'Anyone' access."
-      );
+      showAlert("error", "Could not load Google Sheet. Continuing with local session history.");
     }
   }
 
   async function sendSheetMutation(payload) {
-    if (!appsScriptUrl) {
-      showAlert("error", "Please connect your Google Drive Sheet URL first.");
-      if (el.sheetModal) el.sheetModal.classList.remove("hidden");
-      return false;
-    }
-
-    if (el.syncIndicator) {
-      el.syncIndicator.textContent = "Saving to Google Drive...";
-    }
+    if (!appsScriptUrl) return true;
 
     try {
       const res = await fetch(appsScriptUrl, {
@@ -881,19 +921,9 @@
         body: JSON.stringify(payload)
       });
       const result = await res.json();
-      if (result.status !== "ok") {
-        throw new Error(result.message || "Google Sheet write failed");
-      }
-      if (el.syncIndicator) {
-        el.syncIndicator.textContent = "Saved to Google Drive";
-      }
-      return true;
+      return result.status === "ok";
     } catch (err) {
-      console.error(err);
-      if (el.syncIndicator) {
-        el.syncIndicator.textContent = "Save Error";
-      }
-      showAlert("error", "Failed to save to Google Drive Sheet. Check internet connection.");
+      console.warn("Google Sheet background sync skipped:", err);
       return false;
     }
   }
@@ -921,11 +951,6 @@
     const received = parseFloat(el.fieldReceived.value);
     const change = Number((received - bill).toFixed(2));
 
-    if (el.saveBtn) {
-      el.saveBtn.disabled = true;
-      el.saveBtn.textContent = "Saving to Drive...";
-    }
-
     if (editingId) {
       const existing = transactions.find((t) => t.id === editingId);
       const updatedTx = {
@@ -938,13 +963,14 @@
         change
       };
 
-      const ok = await sendSheetMutation({ action: "update", transaction: updatedTx });
-      if (ok) {
-        const idx = transactions.findIndex((t) => t.id === editingId);
-        if (idx !== -1) transactions[idx] = updatedTx;
-        clearEntryForm(false);
-        showAlert("success", "Updated in Google Drive Sheet!");
-        renderLedgerAndDashboard();
+      const idx = transactions.findIndex((t) => t.id === editingId);
+      if (idx !== -1) transactions[idx] = updatedTx;
+      clearEntryForm(false);
+      renderLedgerAndDashboard();
+      showAlert("success", "Transaction updated in Transactional History!");
+
+      if (appsScriptUrl) {
+        sendSheetMutation({ action: "update", transaction: updatedTx });
       }
     } else {
       const newTx = {
@@ -957,19 +983,14 @@
         change
       };
 
-      const ok = await sendSheetMutation({ action: "add", transaction: newTx });
-      if (ok) {
-        transactions.unshift(newTx);
-        clearEntryForm(false);
-        showAlert("success", `Saved to Google Sheet: ${product} (Change: ₹${change})`);
-        renderLedgerAndDashboard();
-      }
-    }
+      transactions.unshift(newTx);
+      clearEntryForm(false);
+      renderLedgerAndDashboard();
+      showAlert("success", `Added to History: ${product} (Change: ₹${change})`);
 
-    if (el.saveBtn) {
-      el.saveBtn.disabled = false;
-      el.saveBtn.textContent =
-        el.editId && el.editId.value ? "✔ Update Transaction" : "💾 Save Transaction";
+      if (appsScriptUrl) {
+        sendSheetMutation({ action: "add", transaction: newTx });
+      }
     }
   }
 
@@ -1010,23 +1031,16 @@
   async function deleteTransaction(id, btnEl) {
     if (btnEl) btnEl.disabled = true;
 
-    const previousList = [...transactions];
     transactions = transactions.filter((t) => t.id !== id);
     if (el.editId && el.editId.value === id) {
       clearEntryForm(false);
     }
     renderLedgerAndDashboard();
+    showAlert("success", "Wrong entry deleted from Transactional History.");
 
     if (appsScriptUrl) {
-      const ok = await sendSheetMutation({ action: "delete", id });
-      if (!ok) {
-        transactions = previousList;
-        renderLedgerAndDashboard();
-        return;
-      }
+      sendSheetMutation({ action: "delete", id });
     }
-
-    showAlert("success", "Wrong entry deleted.");
   }
 
   function getFilteredTransactions() {
@@ -1263,11 +1277,11 @@
     if (el.confirmClearBtn) {
       el.confirmClearBtn.addEventListener("click", async () => {
         if (el.confirmModal) el.confirmModal.classList.add("hidden");
-        const ok = await sendSheetMutation({ action: "clearAll" });
-        if (ok) {
-          transactions = [];
-          renderLedgerAndDashboard();
-          showAlert("success", "All rows cleared from Google Drive Sheet.");
+        transactions = [];
+        renderLedgerAndDashboard();
+        showAlert("success", "All rows cleared from Transactional History.");
+        if (appsScriptUrl) {
+          sendSheetMutation({ action: "clearAll" });
         }
       });
     }
@@ -1310,12 +1324,7 @@
     if (el.dateFilter) el.dateFilter.value = getTodayISO();
     initSpeechRecognition();
     bindEvents();
-
-    if (appsScriptUrl) {
-      fetchSheetTransactions();
-    } else {
-      renderLedgerAndDashboard();
-    }
+    fetchSheetTransactions();
   }
 
   if (document.readyState === "loading") {
