@@ -1,7 +1,7 @@
 /**
- * MedVoice POS — Multi-Entry Continuous Voice Cash Register
+ * MedVoice POS — Sequential One-by-One Voice Cash Register
  * - Zero localStorage (100% Google Drive Sheet cloud storage via Apps Script)
- * - Extracts and creates multiple entries whenever multiple amounts appear in speech/text
+ * - Processes multiple detected amounts one by one through the Transaction Entry card
  * - Supports English, Hinglish, Hindi, and Marathi numbers & keywords
  * - Continuous silence-proof recording until user taps Stop
  * - Instant Delete button on every ledger row
@@ -18,13 +18,15 @@
   // In-memory state only (NO localStorage used anywhere)
   let appsScriptUrl = getInitialScriptUrl();
   let transactions = [];
+  let entryQueue = [];
+  let queueTotalCount = 0;
+  let isProcessingQueue = false;
   let isRecording = false;
   let userRequestedStop = false;
   let recognition = null;
   let restartTimer = null;
-  let isAutoSaving = false;
-  let lastAutoSavedBatchSig = "";
-  let lastAutoSavedTime = 0;
+  let lastQueuedSpeech = "";
+  let lastQueuedTime = 0;
 
   function getInitialScriptUrl() {
     try {
@@ -375,16 +377,10 @@
       .join(" ");
   }
 
-  /**
-   * Splits a spoken/typed sentence into multiple transaction entries whenever
-   * multiple amounts or multi-item billing clauses are detected.
-   */
   function extractMultipleTransactions(rawText) {
     const normalized = normalizeSpokenNumbers(rawText);
     if (!normalized.trim()) return [];
 
-    // Split sentence on commas, semicolons, "next", "aur", "aani", "and then",
-    // or whenever a new bill/amount/medicine phrase starts after an existing amount
     const clauseParts = normalized
       .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\band then\b|\bthen\b)\s*/i)
       .map((s) => s.trim())
@@ -411,15 +407,12 @@
     clauseParts.forEach((part) => {
       const billMatch = part.match(billPattern);
       const receivedMatch = part.match(receivedPattern);
-
-      // Extract standalone numbers (ignoring common tablet mg dosages when followed by medicine name)
       const numMatches = [...part.matchAll(/\b(\d+(?:\.\d+)?)\b/g)].map((m) =>
         parseFloat(m[1])
       );
 
       if (numMatches.length === 0) return;
 
-      // Case A: Explicit bill + received in the same clause
       if (billMatch || receivedMatch) {
         const bill = billMatch
           ? parseFloat(billMatch[1])
@@ -437,9 +430,7 @@
         return;
       }
 
-      // Case B: Multiple numbers in one clause without explicit keywords (e.g., "Paracetamol 50 Crocin 80 Dolo 120")
       if (numMatches.length > 1) {
-        // Check if first two numbers look like [bill, received] with a single product name before them
         const beforeFirstNum = part.split(/\b\d+(?:\.\d+)?\b/)[0] || "";
         const cleanPrefix = formatProductName(beforeFirstNum);
         const tokensAfter = part.replace(beforeFirstNum, "").trim();
@@ -460,7 +451,6 @@
           return;
         }
 
-        // Otherwise create a separate transaction entry for every detected amount
         const chunks = part.split(/(\b\d+(?:\.\d+)?\b)/);
         let pendingLabel = "";
         for (let i = 0; i < chunks.length; i++) {
@@ -482,7 +472,6 @@
         return;
       }
 
-      // Case C: Single amount in clause (e.g., "Crocin 80" or "150")
       const singleAmount = numMatches[0];
       const productPart = part.split(/\b\d+(?:\.\d+)?\b/)[0] || "";
       entries.push({
@@ -497,8 +486,101 @@
   }
 
   // =========================================================================
-  // 6. VOICE RECORDING ENGINE (CONTINUOUS + SILENCE-PROOF + MULTI-ENTRY AUTO-SAVE)
+  // 6. ONE-BY-ONE TRANSACTION ENTRY QUEUE & CONTINUOUS VOICE RECORDING
   // =========================================================================
+  function populateEntryCard(item, stepIndex, totalSteps) {
+    if (el.editId) el.editId.value = "";
+    if (el.entryCardTitle) {
+      el.entryCardTitle.textContent =
+        totalSteps > 1
+          ? `Transaction Entry (${stepIndex} of ${totalSteps})`
+          : "Transaction Entry";
+    }
+    if (el.fieldProduct) el.fieldProduct.value = item.product;
+    if (el.fieldBill) el.fieldBill.value = item.bill;
+    if (el.fieldReceived) el.fieldReceived.value = item.received;
+    recalculateChangeAndValidate(false);
+  }
+
+  function enqueueEntriesOneByOne(entries) {
+    if (!entries || entries.length === 0) return;
+
+    const sig = entries
+      .map((e) => `${e.product.toLowerCase()}|${e.bill}|${e.received}`)
+      .join("||");
+    const nowMs = Date.now();
+    if (sig === lastQueuedSpeech && nowMs - lastQueuedTime < 3500) {
+      return;
+    }
+    lastQueuedSpeech = sig;
+    lastQueuedTime = nowMs;
+
+    entryQueue = entryQueue.concat(entries);
+    queueTotalCount = entryQueue.length;
+
+    if (!isProcessingQueue) {
+      processNextQueuedEntry();
+    }
+  }
+
+  async function processNextQueuedEntry() {
+    if (entryQueue.length === 0) {
+      isProcessingQueue = false;
+      queueTotalCount = 0;
+      if (el.entryCardTitle) el.entryCardTitle.textContent = "Transaction Entry";
+      return;
+    }
+
+    isProcessingQueue = true;
+    const currentItem = entryQueue.shift();
+    const currentStep = queueTotalCount - entryQueue.length;
+
+    // Show this entry inside the Transaction Entry card
+    populateEntryCard(currentItem, currentStep, queueTotalCount);
+
+    if (currentItem.received < currentItem.bill) {
+      showAlert(
+        "warning",
+        `Entry ${currentStep}: Amount received is less than bill amount (${currentItem.product})`
+      );
+      setTimeout(processNextQueuedEntry, 1100);
+      return;
+    }
+
+    const newTx = {
+      id: "tx_" + Date.now() + "_" + currentStep + "_" + Math.random().toString(36).slice(2, 5),
+      date: getTodayISO(),
+      time: formatTime12Hour(),
+      product: currentItem.product,
+      bill: currentItem.bill,
+      received: currentItem.received,
+      change: Number((currentItem.received - currentItem.bill).toFixed(2))
+    };
+
+    const ok = await sendSheetMutation({ action: "add", transaction: newTx });
+    if (ok) {
+      transactions.unshift(newTx);
+      renderLedgerAndDashboard();
+      showAlert(
+        "success",
+        `Entry ${currentStep} added: ${newTx.product} | Bill: ₹${newTx.bill} | Recv: ₹${newTx.received} | Change: ₹${newTx.change}`
+      );
+    }
+
+    // Brief pause so the cashier sees each entry in Transaction Entry before the next loads
+    setTimeout(() => {
+      if (entryQueue.length > 0) {
+        processNextQueuedEntry();
+      } else {
+        isProcessingQueue = false;
+        queueTotalCount = 0;
+        if (!el.editId || !el.editId.value) {
+          clearEntryForm(false);
+        }
+      }
+    }, 1100);
+  }
+
   function setRecordingUI(active) {
     if (!el.micBtn) return;
     if (active) {
@@ -508,7 +590,7 @@
       }
       if (el.micHint) {
         el.micHint.innerHTML =
-          "Mic stays ON during silence — speak one or multiple amounts in any phrase. Tap <strong>Stop Recording</strong> when done.";
+          "Mic stays ON during silence — detected amounts enter Transaction Entry one by one. Tap <strong>Stop Recording</strong> when done.";
       }
     } else {
       el.micBtn.classList.remove("recording");
@@ -553,16 +635,18 @@
 
       if (interim && el.transcriptInput) {
         el.transcriptInput.value = interim;
-        previewEntriesInForm(extractMultipleTransactions(interim));
+        const liveEntries = extractMultipleTransactions(interim);
+        if (liveEntries.length > 0 && !isProcessingQueue) {
+          populateEntryCard(liveEntries[0], 1, liveEntries.length);
+        }
       }
 
       if (finalChunk.trim()) {
         const cleanSpeech = finalChunk.trim();
         if (el.transcriptInput) el.transcriptInput.value = cleanSpeech;
         const detectedEntries = extractMultipleTransactions(cleanSpeech);
-        previewEntriesInForm(detectedEntries);
         if (detectedEntries.length > 0) {
-          saveMultipleEntriesToSheet(detectedEntries);
+          enqueueEntriesOneByOne(detectedEntries);
         }
       }
     };
@@ -662,82 +746,6 @@
         }
       }
     });
-  }
-
-  function previewEntriesInForm(entries) {
-    if (!entries || entries.length === 0) return;
-    const first = entries[0];
-    if (el.fieldProduct) el.fieldProduct.value = first.product;
-    if (el.fieldBill) el.fieldBill.value = first.bill;
-    if (el.fieldReceived) el.fieldReceived.value = first.received;
-    recalculateChangeAndValidate(false);
-  }
-
-  async function saveMultipleEntriesToSheet(entries) {
-    if (!entries || entries.length === 0 || isAutoSaving) return;
-
-    const batchSig = entries
-      .map((e) => `${e.product.toLowerCase()}|${e.bill}|${e.received}`)
-      .join("||");
-    const nowMs = Date.now();
-
-    if (batchSig === lastAutoSavedBatchSig && nowMs - lastAutoSavedTime < 4000) {
-      return;
-    }
-
-    isAutoSaving = true;
-    lastAutoSavedBatchSig = batchSig;
-    lastAutoSavedTime = nowMs;
-
-    const savedList = [];
-
-    for (let i = 0; i < entries.length; i++) {
-      const item = entries[i];
-      if (item.received < item.bill) {
-        showAlert("warning", `Skipped ${item.product}: Amount received is less than bill amount`);
-        continue;
-      }
-
-      const newTx = {
-        id: "tx_" + nowMs + "_" + i + "_" + Math.random().toString(36).slice(2, 5),
-        date: getTodayISO(),
-        time: formatTime12Hour(),
-        product: item.product,
-        bill: item.bill,
-        received: item.received,
-        change: Number((item.received - item.bill).toFixed(2))
-      };
-
-      const ok = await sendSheetMutation({ action: "add", transaction: newTx });
-      if (ok) {
-        transactions.unshift(newTx);
-        savedList.push(newTx);
-      }
-    }
-
-    isAutoSaving = false;
-
-    if (savedList.length > 0) {
-      renderLedgerAndDashboard();
-      if (savedList.length === 1) {
-        const s = savedList[0];
-        showAlert(
-          "success",
-          `Added to Sheet: ${s.product} | Bill: ₹${s.bill} | Recv: ₹${s.received} | Change: ₹${s.change}`
-        );
-      } else {
-        showAlert(
-          "success",
-          `Added ${savedList.length} entries to Sheet from speech.`
-        );
-      }
-
-      setTimeout(() => {
-        if (!el.editId || !el.editId.value) {
-          clearEntryForm(false);
-        }
-      }, 1200);
-    }
   }
 
   // =========================================================================
@@ -896,14 +904,13 @@
   async function handleFormSubmit(e) {
     e.preventDefault();
 
-    // If user typed/pasted multiple amounts into product/transcript, create all entries
     const multiFromText = extractMultipleTransactions(
       (el.transcriptInput && el.transcriptInput.value) || ""
     );
     const editingId = el.editId ? el.editId.value : "";
 
     if (!editingId && multiFromText.length > 1) {
-      await saveMultipleEntriesToSheet(multiFromText);
+      enqueueEntriesOneByOne(multiFromText);
       return;
     }
 
@@ -967,6 +974,9 @@
   }
 
   function clearEntryForm(clearAlert = true) {
+    entryQueue = [];
+    queueTotalCount = 0;
+    isProcessingQueue = false;
     if (el.editId) el.editId.value = "";
     if (el.entryCardTitle) el.entryCardTitle.textContent = "Transaction Entry";
     if (el.saveBtn) el.saveBtn.textContent = "💾 Save Transaction";
@@ -1000,7 +1010,6 @@
   async function deleteTransaction(id, btnEl) {
     if (btnEl) btnEl.disabled = true;
 
-    // Remove immediately from local list so wrong entries disappear right away
     const previousList = [...transactions];
     transactions = transactions.filter((t) => t.id !== id);
     if (el.editId && el.editId.value === id) {
@@ -1011,7 +1020,6 @@
     if (appsScriptUrl) {
       const ok = await sendSheetMutation({ action: "delete", id });
       if (!ok) {
-        // Restore if cloud delete failed
         transactions = previousList;
         renderLedgerAndDashboard();
         return;
@@ -1169,7 +1177,10 @@
 
     if (el.transcriptInput) {
       el.transcriptInput.addEventListener("input", () => {
-        previewEntriesInForm(extractMultipleTransactions(el.transcriptInput.value));
+        const liveEntries = extractMultipleTransactions(el.transcriptInput.value);
+        if (liveEntries.length > 0 && !isProcessingQueue) {
+          populateEntryCard(liveEntries[0], 1, liveEntries.length);
+        }
       });
     }
 
@@ -1177,9 +1188,8 @@
       el.reparseBtn.addEventListener("click", () => {
         const text = el.transcriptInput ? el.transcriptInput.value : "";
         const detected = extractMultipleTransactions(text);
-        previewEntriesInForm(detected);
         if (detected.length > 0) {
-          saveMultipleEntriesToSheet(detected);
+          enqueueEntriesOneByOne(detected);
         }
       });
     }
