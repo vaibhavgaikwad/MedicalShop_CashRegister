@@ -4,7 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
   <meta name="theme-color" content="#0284c7" />
-  <title>MedVoice POS — Mobile Cloud Cash Register</title>
+  <title>MedVoice POS — ElevenLabs Voice Cash Register</title>
   <link rel="stylesheet" href="style.css" />
   <!-- SheetJS for Excel (.xlsx) Export -->
   <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
@@ -17,7 +17,7 @@
         <div class="logo-icon">✚</div>
         <div>
           <h1>MedVoice Cash Register</h1>
-          <span class="subtitle">Google Drive Sheet Cloud POS</span>
+          <span class="subtitle">ElevenLabs Speech-to-Text POS</span>
         </div>
       </div>
 
@@ -27,18 +27,30 @@
       </div>
 
       <div class="header-actions">
-        <button id="sheet-config-btn" class="btn btn-outline" type="button">
-          <span id="cloud-dot" class="status-dot offline"></span>
-          <span id="cloud-status">Connect Drive Sheet</span>
-        </button>
-        <button id="refresh-btn" class="btn btn-icon" type="button" title="Sync from Google Sheet" aria-label="Sync">
-          🔄
-        </button>
         <button id="theme-toggle" class="btn btn-icon" type="button" title="Toggle Dark Mode" aria-label="Dark Mode">
           🌙
         </button>
       </div>
     </header>
+
+    <!-- ELEVENLABS API KEY BAR (ENTER KEY FROM UI) -->
+    <section class="panel api-panel" aria-label="ElevenLabs API Configuration">
+      <div class="api-bar">
+        <div class="form-group api-key-group">
+          <label for="elevenlabs-api-key">ElevenLabs API Key (xi-api-key)</label>
+          <input
+            type="password"
+            id="elevenlabs-api-key"
+            placeholder="Paste your ElevenLabs API key here..."
+            autocomplete="off"
+          />
+        </div>
+        <button id="toggle-key-visibility" class="btn btn-outline" type="button">
+          Show
+        </button>
+        <span id="api-key-status" class="status-pill">Key Not Entered</span>
+      </div>
+    </section>
 
     <!-- DAILY SUMMARY DASHBOARD -->
     <section class="summary-grid" aria-label="Daily Summary">
@@ -60,18 +72,18 @@
       </div>
     </section>
 
-    <!-- MAIN WORKSPACE: VOICE & TRANSACTION ENTRY -->
+    <!-- MAIN WORKSPACE: ELEVENLABS VOICE & TRANSACTION ENTRY -->
     <main class="workspace-grid">
       <!-- LEFT: VOICE CAPTURE PANEL -->
       <section class="panel voice-panel">
         <div class="panel-header">
-          <h2>Voice Command</h2>
+          <h2>ElevenLabs Voice Command</h2>
           <div class="lang-selector-wrap">
             <label for="voice-lang">Language:</label>
             <select id="voice-lang" class="select-input">
-              <option value="mr-IN">मराठी / Marathi (mr-IN)</option>
-              <option value="hi-IN">हिन्दी / Hindi (hi-IN)</option>
-              <option value="en-IN">English / Hinglish (en-IN)</option>
+              <option value="mr">मराठी / Marathi</option>
+              <option value="hi">हिन्दी / Hindi</option>
+              <option value="en">English / Hinglish</option>
             </select>
           </div>
         </div>
@@ -82,20 +94,21 @@
             <span id="mic-label">Start Recording</span>
           </button>
           <p id="mic-hint" class="mic-hint">
-            Speak naturally: <em>"Paracetamol 500, bill one hundred forty five, customer gave two hundred"</em>
+            Stays ON during silence until you tap <strong>Stop Recording</strong>. Speak e.g.:
+            <em>"Crocin bill eighty received hundred, Dolo bill sixty received hundred"</em>
           </p>
         </div>
 
         <div class="transcript-box">
           <div class="transcript-header">
             <span>Recognized Speech Transcript</span>
-            <button id="reparse-btn" class="btn-link" type="button">Extract Values</button>
+            <button id="reparse-btn" class="btn-link" type="button">Add Entries One-by-One</button>
           </div>
           <textarea
             id="transcript-input"
             rows="3"
             enterkeyhint="done"
-            placeholder="Spoken text appears here (or tap here &amp; use your phone keyboard mic)..."
+            placeholder="Transcribed speech from ElevenLabs appears here (or type/paste text and click Add Entries One-by-One)..."
           ></textarea>
         </div>
 
@@ -107,7 +120,7 @@
       <section class="panel entry-panel">
         <div class="panel-header">
           <h2 id="entry-card-title">Transaction Entry</h2>
-          <span class="cloud-badge" id="sync-indicator">☁️ Direct Google Sheet Mode</span>
+          <span class="status-pill active-pill" id="entry-mode-badge">One-by-One Queue Ready</span>
         </div>
 
         <form id="transaction-form" class="entry-form" novalidate>
@@ -174,11 +187,11 @@
       </section>
     </main>
 
-    <!-- TRANSACTION LEDGER & CONTROLS -->
+    <!-- TRANSACTIONAL HISTORY LEDGER -->
     <section class="panel ledger-panel">
       <div class="ledger-toolbar">
         <div class="toolbar-left">
-          <h2>Google Sheet Ledger</h2>
+          <h2>Transactional History</h2>
           <span id="running-total-pill" class="running-pill">Running Total: ₹0</span>
         </div>
 
@@ -222,47 +235,22 @@
           <tbody id="tx-tbody"></tbody>
         </table>
         <div id="empty-state" class="empty-state">
-          Connect your Google Drive Sheet URL or add a transaction to begin.
+          No transactions in history yet. Enter your ElevenLabs API key and tap Start Recording.
         </div>
       </div>
     </section>
   </div>
 
-  <!-- CLEAR ALL DATA CONFIRMATION MODAL -->
+  <!-- CLEAR ALL CONFIRMATION MODAL -->
   <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
     <div class="modal-card">
-      <h3>⚠️ Clear All Google Sheet Rows?</h3>
+      <h3>⚠️ Clear All Transactional History?</h3>
       <p>
-        This will permanently delete all transaction rows from your connected Google Sheet in Google Drive. Export your Excel backup first if needed.
+        This will remove all transactions currently listed in Transactional History. Export your Excel sheet first if you need a copy.
       </p>
       <div class="modal-actions">
         <button id="cancel-clear-btn" class="btn btn-secondary" type="button">Cancel</button>
         <button id="confirm-clear-btn" class="btn btn-danger" type="button">Yes, Delete All</button>
-      </div>
-    </div>
-  </div>
-
-  <!-- GOOGLE DRIVE SHEET CONNECTION MODAL -->
-  <div id="sheet-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <h3>☁️ Connect Google Drive Sheet</h3>
-      <p class="modal-desc">
-        Paste your deployed <strong>Google Apps Script Web App URL</strong>. Zero data is stored in browser localStorage—all transactions live directly in your Google Sheet.
-      </p>
-      <div class="form-group">
-        <label for="script-url-input">Apps Script Web App URL</label>
-        <input
-          type="url"
-          id="script-url-input"
-          placeholder="https://script.google.com/macros/s/.../exec"
-        />
-      </div>
-      <div id="bookmark-tip" class="bookmark-tip hidden">
-        Tip: Bookmark this page after connecting so your Sheet URL stays in the link without using localStorage.
-      </div>
-      <div class="modal-actions">
-        <button id="close-sheet-modal" class="btn btn-secondary" type="button">Close</button>
-        <button id="connect-sheet-btn" class="btn btn-primary" type="button">Connect &amp; Load Sheet</button>
       </div>
     </div>
   </div>
