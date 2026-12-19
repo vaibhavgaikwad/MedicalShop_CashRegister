@@ -1,16 +1,13 @@
 /**
- * MedVoice POS — Complete Voice Cash Register Script
+ * MedVoice POS — Non-Blocking Voice Cash Register
  * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
- * - Free Whisper (Transformers.js) + Optional ElevenLabs STT (UI xi-api-key)
- * - Explicit Whisper language hint ("mr" in Mixed mode) + silence/hallucination filtering
- * - Voice-activity-aware segment rotation + force-stop state machine
- * - One-by-one Transaction Entry queue + Test Parser quick-check
+ * - Default: Non-blocking Web Speech API (Marathi mr-IN / Hindi hi-IN / English en-IN)
+ * - Optional: ElevenLabs STT (POST /v1/speech-to-text) using UI xi-api-key
+ * - One-by-one Transaction Entry queue + Test Parser + Edit/Delete
  */
 
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
-const WHISPER_MODEL_ID = "onnx-community/whisper-small";
-const TRANSFORMERS_CDN = "https://cdn.jsdelivr.net/npm/@huggingface/transformers@3";
 
 const NON_SPEECH_TAG_RE =
   /^\s*[\[(](?:speaking in foreign language|music|applause|laughter|silence|inaudible|noise|foreign)[\])]\s*$/i;
@@ -19,19 +16,24 @@ let transactions = [];
 let entryQueue = [];
 let queueTotalCount = 0;
 let isProcessingQueue = false;
+let queueTimer = null;
 
-// State machine: "idle" | "recording" | "stopping"
+// Recording state: "idle" | "recording" | "stopping"
 let recState = "idle";
+let speechRec = null;
+let speechRestartTimer = null;
+let lastSpeechTurnText = "";
+let lastSpeechTurnAt = 0;
+
 let mediaStream = null;
 let mediaRecorder = null;
 let recordedChunks = [];
 let segmentTimer = null;
-let rafId = null;
+let meterTimer = null;
 let monitorCtx = null;
 let analyser = null;
 let lastVoiceDetectedAt = 0;
 let segmentHadVoice = false;
-let whisperPipePromise = null;
 let isTranscribing = false;
 
 const el = {
@@ -76,6 +78,43 @@ const el = {
   confirmClearBtn: document.getElementById("confirm-clear-btn")
 };
 
+function upgradeEngineOptions() {
+  if (!el.sttEngine) return;
+  const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  el.sttEngine.innerHTML = "";
+
+  const optBrowser = document.createElement("option");
+  optBrowser.value = "webspeech";
+  optBrowser.textContent = hasWebSpeech
+    ? "Browser Speech API (Fast, No Hang)"
+    : "Browser Speech API (Unavailable on this browser)";
+  el.sttEngine.appendChild(optBrowser);
+
+  const optEleven = document.createElement("option");
+  optEleven.value = "elevenlabs";
+  optEleven.textContent = "ElevenLabs STT (Use UI API Key)";
+  el.sttEngine.appendChild(optEleven);
+
+  el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
+}
+
+function upgradeLangOptions() {
+  if (!el.voiceLang) return;
+  el.voiceLang.innerHTML = "";
+  const choices = [
+    { value: "mr-IN", label: "मराठी + English (mr-IN)" },
+    { value: "hi-IN", label: "हिन्दी + English (hi-IN)" },
+    { value: "en-IN", label: "English / Hinglish (en-IN)" }
+  ];
+  choices.forEach((c) => {
+    const opt = document.createElement("option");
+    opt.value = c.value;
+    opt.textContent = c.label;
+    el.voiceLang.appendChild(opt);
+  });
+  el.voiceLang.value = "mr-IN";
+}
+
 function injectTestParserButton() {
   const header = el.reparseBtn && el.reparseBtn.parentElement;
   if (!header || document.getElementById("test-parser-btn")) return;
@@ -91,17 +130,14 @@ function injectTestParserButton() {
       "Crocin bill eighty received hundred, Dolo bill एकशेवीस दिले दोनशे, Paracetamol 50";
     if (el.transcriptInput) el.transcriptInput.value = sample;
     const entries = extractMultipleTransactions(sample);
-    if (entries.length) {
-      enqueueEntriesOneByOne(entries);
-    } else {
-      showAlert("warning", "Test Parser found no entries.");
-    }
+    if (entries.length) enqueueEntriesOneByOne(entries);
+    else showAlert("warning", "Test Parser found no entries.");
   });
   header.insertBefore(testBtn, el.reparseBtn);
 }
 
 function getEngine() {
-  return (el.sttEngine && el.sttEngine.value) || "whisper";
+  return (el.sttEngine && el.sttEngine.value) || "webspeech";
 }
 
 function getApiKey() {
@@ -110,8 +146,8 @@ function getApiKey() {
 
 function updateEngineStatus() {
   if (!el.apiKeyStatus) return;
-  if (getEngine() === "whisper") {
-    el.apiKeyStatus.textContent = "Whisper Ready (Free)";
+  if (getEngine() === "webspeech") {
+    el.apiKeyStatus.textContent = "Browser Speech Ready";
     el.apiKeyStatus.classList.add("ready");
     return;
   }
@@ -160,7 +196,7 @@ function startClock() {
   setInterval(tick, 1000);
 }
 
-// --- Multilingual Number & Amount Parser (Marathi + Hindi + English) ---
+// --- Marathi + Hindi + English Spoken Number Parser ---
 const EXACT_NUMBERS = {
   "सव्वाशे": 125, savvashe: 125,
   "दीडशे": 150, didshe: 150, deedshe: 150,
@@ -383,86 +419,87 @@ function isHallucinatedTag(text) {
   const cleaned = String(text || "").trim();
   if (!cleaned) return true;
   if (NON_SPEECH_TAG_RE.test(cleaned)) return true;
-  const stripped = cleaned.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim();
-  return stripped.length === 0;
+  return cleaned.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim().length === 0;
 }
 
-// --- Lazy Whisper Loader + ElevenLabs Transcription ---
-async function getWhisperPipe() {
-  if (!whisperPipePromise) {
-    if (el.entryModeBadge) el.entryModeBadge.textContent = "Loading Whisper AI...";
-    whisperPipePromise = (async () => {
-      const mod = await import(TRANSFORMERS_CDN);
-      return mod.pipeline("automatic-speech-recognition", WHISPER_MODEL_ID, {
-        dtype: "q8"
-      });
-    })().catch((err) => {
-      whisperPipePromise = null;
-      throw err;
-    });
+// --- Non-Blocking Browser Speech API ---
+function startWebSpeechLoop() {
+  const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+  if (!SR) {
+    recState = "idle";
+    setRecordingUI("idle");
+    showAlert("error", "Browser Speech API not supported here. Switch to ElevenLabs STT or type text.");
+    return;
   }
-  return whisperPipePromise;
-}
 
-async function decodeToMono16k(audioBlob) {
-  const arrayBuf = await audioBlob.arrayBuffer();
-  const AudioCtx = window.AudioContext || window.webkitAudioContext;
-  const ctx = new AudioCtx();
+  clearTimeout(speechRestartTimer);
+  const rec = new SR();
+  speechRec = rec;
+  rec.continuous = false;
+  rec.interimResults = true;
+  rec.maxAlternatives = 1;
+  rec.lang = (el.voiceLang && el.voiceLang.value) || "mr-IN";
+
+  let turnFinal = "";
+  rec.onresult = (event) => {
+    let interim = "";
+    for (let i = event.resultIndex; i < event.results.length; i++) {
+      const txt = event.results[i][0].transcript;
+      if (event.results[i].isFinal) turnFinal += " " + txt;
+      else interim += txt;
+    }
+    const shown = (turnFinal || interim).trim();
+    if (shown && el.transcriptInput) el.transcriptInput.value = shown;
+  };
+
+  rec.onerror = (e) => {
+    if (e.error === "no-speech" || e.error === "aborted" || e.error === "network") return;
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+      forceStopRecording();
+      showAlert("error", "Microphone permission denied in browser settings.");
+    }
+  };
+
+  rec.onend = () => {
+    const clean = turnFinal.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim();
+    const now = Date.now();
+    if (clean && !isHallucinatedTag(clean) && (clean !== lastSpeechTurnText || now - lastSpeechTurnAt > 3000)) {
+      lastSpeechTurnText = clean;
+      lastSpeechTurnAt = now;
+      const entries = extractMultipleTransactions(clean);
+      if (entries.length) enqueueEntriesOneByOne(entries);
+      else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
+    }
+    if (recState === "recording") {
+      speechRestartTimer = setTimeout(startWebSpeechLoop, 220);
+    } else {
+      recState = "idle";
+      setRecordingUI("idle");
+    }
+  };
+
   try {
-    const decoded = await ctx.decodeAudioData(arrayBuf);
-    const OfflineCtx = window.OfflineAudioContext || window.webkitOfflineAudioContext;
-    const offline = new OfflineCtx(
-      1,
-      Math.max(1, Math.ceil(decoded.duration * 16000)),
-      16000
-    );
-    const src = offline.createBufferSource();
-    src.buffer = decoded;
-    src.connect(offline.destination);
-    src.start();
-    const rendered = await offline.startRendering();
-    return rendered.getChannelData(0);
-  } finally {
-    try {
-      await ctx.close();
-    } catch (_) {}
+    rec.start();
+  } catch (err) {
+    recState = "idle";
+    setRecordingUI("idle");
+    showAlert("error", `Speech start failed: ${err.message}`);
   }
 }
 
-async function transcribeWithWhisper(audioBlob) {
-  const pipe = await getWhisperPipe();
-  const pcm16k = await decodeToMono16k(audioBlob);
-
-  let peak = 0;
-  for (let i = 0; i < pcm16k.length; i += 4) {
-    const v = Math.abs(pcm16k[i]);
-    if (v > peak) peak = v;
-  }
-  if (peak < 0.025) return "";
-
-  const mode = el.voiceLang ? el.voiceLang.value : "auto";
-  const lang = mode === "auto" ? "mr" : mode;
-  const result = await pipe(pcm16k, {
-    task: "transcribe",
-    language: lang,
-    condition_on_previous_text: false
-  });
-  if (el.entryModeBadge) el.entryModeBadge.textContent = "One-by-One Queue Ready";
-  return String((result && result.text) || "").trim();
-}
-
+// --- ElevenLabs STT (Segmented MediaRecorder with Throttled Meter) ---
 async function transcribeWithElevenLabs(audioBlob) {
   const apiKey = getApiKey();
   if (!apiKey) {
-    showAlert("error", "Enter your ElevenLabs API key above or switch to Free Whisper.");
+    showAlert("error", "Enter your ElevenLabs API key above first.");
     return "";
   }
   const formData = new FormData();
   const ext = audioBlob.type.includes("mp4") ? "mp4" : "webm";
   formData.append("file", audioBlob, `recording.${ext}`);
   formData.append("model_id", ELEVENLABS_STT_MODEL);
-  const mode = el.voiceLang ? el.voiceLang.value : "auto";
-  if (mode !== "auto") formData.append("language_code", mode);
+  const lang = (el.voiceLang && el.voiceLang.value) || "mr-IN";
+  formData.append("language_code", lang.split("-")[0]);
 
   const res = await fetch(ELEVENLABS_STT_URL, {
     method: "POST",
@@ -470,60 +507,32 @@ async function transcribeWithElevenLabs(audioBlob) {
     body: formData
   });
   const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data?.detail?.message || data?.message || `HTTP ${res.status}`);
-  }
+  if (!res.ok) throw new Error(data?.detail?.message || data?.message || `HTTP ${res.status}`);
   return String(data?.text || "").trim();
 }
 
-async function handleRecordedBlob(blob) {
-  if (!blob || blob.size < 1200 || isTranscribing) return;
+async function handleElevenLabsSegment(blob) {
+  if (!blob || blob.size < 1200 || !segmentHadVoice || isTranscribing) return;
   isTranscribing = true;
+  if (el.entryModeBadge) el.entryModeBadge.textContent = "Transcribing...";
   try {
-    const rawText =
-      getEngine() === "elevenlabs"
-        ? await transcribeWithElevenLabs(blob)
-        : await transcribeWithWhisper(blob);
-    if (!rawText || isHallucinatedTag(rawText)) return;
-
-    const text = rawText
-      .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
-      .replace(/\s+/g, " ")
-      .trim();
-    if (!text) return;
-
-    if (el.transcriptInput) el.transcriptInput.value = text;
-    const entries = extractMultipleTransactions(text);
-    if (entries.length) {
-      enqueueEntriesOneByOne(entries);
-    } else {
-      showAlert("warning", `Heard: "${text}" — no amount detected.`);
-    }
+    const raw = await transcribeWithElevenLabs(blob);
+    const clean = raw.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+    if (!clean || isHallucinatedTag(clean)) return;
+    if (el.transcriptInput) el.transcriptInput.value = clean;
+    const entries = extractMultipleTransactions(clean);
+    if (entries.length) enqueueEntriesOneByOne(entries);
+    else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
   } catch (err) {
-    if (el.entryModeBadge) el.entryModeBadge.textContent = "STT Fallback Ready";
-    showAlert(
-      "error",
-      `Transcription error: ${err.message}. You can also paste/type text and click Add Entries One-by-One.`
-    );
+    showAlert("error", `ElevenLabs STT error: ${err.message}`);
   } finally {
     isTranscribing = false;
+    if (el.entryModeBadge) el.entryModeBadge.textContent = "One-by-One Queue Ready";
   }
 }
 
-// --- Deterministic Recording Controls (Voice-Activity-Aware Rotation) ---
-function setRecordingUI(state) {
-  if (!el.micBtn) return;
-  const active = state === "recording";
-  el.micBtn.classList.toggle("recording", active);
-  el.micBtn.disabled = state === "stopping";
-  if (!el.micLabel) return;
-  if (state === "recording") el.micLabel.textContent = "Stop Recording (Live)";
-  else if (state === "stopping") el.micLabel.textContent = "Stopping...";
-  else el.micLabel.textContent = "Start Recording";
-}
-
-function startLevelMeter(stream) {
-  stopLevelMeter();
+function startThrottledMeter(stream) {
+  stopThrottledMeter();
   try {
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     if (!AudioCtx) return;
@@ -535,7 +544,7 @@ function startLevelMeter(stream) {
     lastVoiceDetectedAt = Date.now();
     segmentHadVoice = false;
 
-    const updateMeter = () => {
+    meterTimer = setInterval(() => {
       if (recState !== "recording" || !analyser) return;
       analyser.getByteFrequencyData(buf);
       const avg = Math.round(buf.reduce((a, b) => a + b, 0) / buf.length);
@@ -547,8 +556,8 @@ function startLevelMeter(stream) {
       if (el.micHint) {
         el.micHint.textContent = `Recording live — mic input level: ${avg}%. Tap Stop Recording when finished.`;
       }
-      // Rotate after a natural pause only once speech occurred in this segment
       if (
+        getEngine() === "elevenlabs" &&
         segmentHadVoice &&
         now - lastVoiceDetectedAt > 1800 &&
         mediaRecorder &&
@@ -559,119 +568,47 @@ function startLevelMeter(stream) {
           mediaRecorder.stop();
         } catch (_) {}
       }
-      rafId = requestAnimationFrame(updateMeter);
-    };
-    rafId = requestAnimationFrame(updateMeter);
+    }, 250);
   } catch (_) {}
 }
 
-function stopLevelMeter() {
-  if (rafId) {
-    cancelAnimationFrame(rafId);
-    rafId = null;
-  }
+function stopThrottledMeter() {
+  clearInterval(meterTimer);
+  meterTimer = null;
   analyser = null;
   if (monitorCtx) {
-    const ctxToClose = monitorCtx;
+    const ctx = monitorCtx;
     monitorCtx = null;
-    ctxToClose.close().catch(() => {});
+    ctx.close().catch(() => {});
   }
 }
 
-function forceStopRecording() {
-  recState = "stopping";
-  setRecordingUI("stopping");
-  clearTimeout(segmentTimer);
-  segmentTimer = null;
-  stopLevelMeter();
-
-  const recorder = mediaRecorder;
-  mediaRecorder = null;
-  const hadVoice = segmentHadVoice;
-
-  const finishCleanup = () => {
-    if (mediaStream) {
-      mediaStream.getTracks().forEach((t) => {
-        try {
-          t.stop();
-        } catch (_) {}
-      });
-      mediaStream = null;
-    }
-    recordedChunks = [];
-    segmentHadVoice = false;
-    recState = "idle";
-    setRecordingUI("idle");
-    if (el.micHint) {
-      el.micHint.textContent = "Recording stopped. Tap Start Recording to record again.";
-    }
-  };
-
-  if (recorder && recorder.state !== "inactive") {
-    recorder.onstop = () => {
-      const blob = new Blob(recordedChunks, {
-        type: recorder.mimeType || "audio/webm"
-      });
-      finishCleanup();
-      if (hadVoice && blob.size >= 1200) handleRecordedBlob(blob);
-    };
-    try {
-      recorder.stop();
-    } catch (_) {
-      finishCleanup();
-    }
-    setTimeout(() => {
-      if (recState === "stopping") finishCleanup();
-    }, 800);
-  } else {
-    finishCleanup();
-  }
-}
-
-function startRecordingSegment() {
+function startMediaSegment() {
   if (recState !== "recording" || !mediaStream) return;
   recordedChunks = [];
   segmentHadVoice = false;
   lastVoiceDetectedAt = Date.now();
 
-  let recorder;
-  try {
-    const mime = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
-      ? "audio/webm;codecs=opus"
-      : MediaRecorder.isTypeSupported?.("audio/mp4")
-      ? "audio/mp4"
-      : "";
-    recorder = mime
-      ? new MediaRecorder(mediaStream, { mimeType: mime })
-      : new MediaRecorder(mediaStream);
-  } catch (err) {
-    forceStopRecording();
-    showAlert("error", `MediaRecorder failed: ${err.message}`);
-    return;
-  }
+  const mime = MediaRecorder.isTypeSupported?.("audio/webm;codecs=opus")
+    ? "audio/webm;codecs=opus"
+    : MediaRecorder.isTypeSupported?.("audio/mp4")
+    ? "audio/mp4"
+    : "";
+  const rec = mime ? new MediaRecorder(mediaStream, { mimeType: mime }) : new MediaRecorder(mediaStream);
+  mediaRecorder = rec;
 
-  mediaRecorder = recorder;
-
-  recorder.ondataavailable = (e) => {
+  rec.ondataavailable = (e) => {
     if (e.data && e.data.size > 0) recordedChunks.push(e.data);
   };
-
-  recorder.onstop = () => {
-    const blob = new Blob(recordedChunks, {
-      type: recorder.mimeType || "audio/webm"
-    });
-    const hadVoice = segmentHadVoice;
+  rec.onstop = () => {
+    const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
     recordedChunks = [];
-    if (hadVoice && blob.size >= 1200) handleRecordedBlob(blob);
-
-    if (recState === "recording" && mediaStream) {
-      startRecordingSegment();
-    } else if (recState === "stopping") {
-      forceStopRecording();
-    }
+    handleElevenLabsSegment(blob);
+    if (recState === "recording" && mediaStream) startMediaSegment();
+    else finishMediaCleanup();
   };
 
-  recorder.start(500);
+  rec.start(500);
   clearTimeout(segmentTimer);
   segmentTimer = setTimeout(() => {
     if (recState === "recording" && mediaRecorder && mediaRecorder.state === "recording") {
@@ -682,46 +619,103 @@ function startRecordingSegment() {
   }, 8000);
 }
 
+function finishMediaCleanup() {
+  if (mediaStream) {
+    mediaStream.getTracks().forEach((t) => {
+      try {
+        t.stop();
+      } catch (_) {}
+    });
+    mediaStream = null;
+  }
+  mediaRecorder = null;
+  recordedChunks = [];
+  recState = "idle";
+  setRecordingUI("idle");
+}
+
+function setRecordingUI(state) {
+  if (!el.micBtn) return;
+  el.micBtn.classList.toggle("recording", state === "recording");
+  el.micBtn.disabled = state === "stopping";
+  if (!el.micLabel) return;
+  if (state === "recording") el.micLabel.textContent = "Stop Recording (Live)";
+  else if (state === "stopping") el.micLabel.textContent = "Stopping...";
+  else el.micLabel.textContent = "Start Recording";
+}
+
+function forceStopRecording() {
+  recState = "stopping";
+  setRecordingUI("stopping");
+  clearTimeout(speechRestartTimer);
+  speechRestartTimer = null;
+  clearTimeout(segmentTimer);
+  segmentTimer = null;
+  stopThrottledMeter();
+
+  if (speechRec) {
+    const r = speechRec;
+    speechRec = null;
+    r.onend = null;
+    try {
+      r.stop();
+    } catch (_) {}
+  }
+
+  if (mediaRecorder && mediaRecorder.state !== "inactive") {
+    const mr = mediaRecorder;
+    mediaRecorder = null;
+    try {
+      mr.stop();
+    } catch (_) {
+      finishMediaCleanup();
+    }
+    setTimeout(() => {
+      if (recState === "stopping") finishMediaCleanup();
+    }, 600);
+  } else {
+    finishMediaCleanup();
+  }
+
+  if (el.micHint) {
+    el.micHint.textContent = "Recording stopped. Tap Start Recording to record again.";
+  }
+}
+
 async function startRecording() {
   if (recState !== "idle") return;
-  if (getEngine() === "elevenlabs" && !getApiKey()) {
-    showAlert("error", "Enter your ElevenLabs API key above or switch to Free Whisper.");
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showAlert(
-      "error",
-      "This browser does not support microphone MediaRecorder over this connection."
-    );
+  hideAlert();
+
+  if (getEngine() === "webspeech") {
+    recState = "recording";
+    setRecordingUI("recording");
+    startWebSpeechLoop();
     return;
   }
 
-  hideAlert();
+  if (!getApiKey()) {
+    showAlert("error", "Enter your ElevenLabs API key above first.");
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
+    showAlert("error", "Microphone recording is unavailable in this browser.");
+    return;
+  }
+
   try {
     mediaStream = await navigator.mediaDevices.getUserMedia({
       audio: { echoCancellation: true, noiseSuppression: true }
     });
   } catch (err) {
-    recState = "idle";
-    setRecordingUI("idle");
+    finishMediaCleanup();
     showAlert("error", `Microphone permission failed: ${err.message || err.name}`);
     return;
   }
 
   recState = "recording";
   setRecordingUI("recording");
-  startLevelMeter(mediaStream);
-  startRecordingSegment();
-
-  if (getEngine() === "whisper") {
-    getWhisperPipe().catch((err) => {
-      if (el.entryModeBadge) el.entryModeBadge.textContent = "Whisper Unavailable";
-      showAlert(
-        "warning",
-        `Whisper model load warning: ${err.message}. You can paste text or use ElevenLabs.`
-      );
-    });
-  }
+  startThrottledMeter(mediaStream);
+  startMediaSegment();
 }
 
 // --- One-by-One Queue & History ---
@@ -744,6 +738,7 @@ function enqueueEntriesOneByOne(entries) {
 }
 
 function processNextQueuedEntry() {
+  clearTimeout(queueTimer);
   if (!entryQueue.length) {
     isProcessingQueue = false;
     queueTotalCount = 0;
@@ -756,11 +751,8 @@ function processNextQueuedEntry() {
   populateEntryCard(item, step, queueTotalCount);
 
   if (item.received < item.bill) {
-    showAlert(
-      "warning",
-      `Entry ${step}: Amount received is less than bill amount (${item.product})`
-    );
-    setTimeout(processNextQueuedEntry, 900);
+    showAlert("warning", `Entry ${step}: Amount received is less than bill amount (${item.product})`);
+    queueTimer = setTimeout(processNextQueuedEntry, 800);
     return;
   }
 
@@ -775,19 +767,16 @@ function processNextQueuedEntry() {
   };
   transactions.unshift(tx);
   renderLedgerAndDashboard();
-  showAlert(
-    "success",
-    `Added to History (${step}): ${tx.product} | Bill: ₹${tx.bill} | Change: ₹${tx.change}`
-  );
+  showAlert("success", `Added to History (${step}): ${tx.product} | Bill: ₹${tx.bill} | Change: ₹${tx.change}`);
 
-  setTimeout(() => {
+  queueTimer = setTimeout(() => {
     if (entryQueue.length) processNextQueuedEntry();
     else {
       isProcessingQueue = false;
       queueTotalCount = 0;
       if (!el.editId?.value) clearEntryForm(false);
     }
-  }, 900);
+  }, 800);
 }
 
 function recalculateChangeAndValidate(showErrors = true) {
@@ -835,6 +824,7 @@ function hideAlert() {
 }
 
 function clearEntryForm(clearAlert = true) {
+  clearTimeout(queueTimer);
   entryQueue = [];
   queueTotalCount = 0;
   isProcessingQueue = false;
@@ -938,8 +928,23 @@ function exportToExcel() {
 }
 
 function bindEvents() {
+  upgradeEngineOptions();
+  upgradeLangOptions();
   injectTestParserButton();
-  el.sttEngine?.addEventListener("change", updateEngineStatus);
+  updateEngineStatus();
+
+  el.sttEngine?.addEventListener("change", () => {
+    if (recState !== "idle") forceStopRecording();
+    updateEngineStatus();
+  });
+  el.voiceLang?.addEventListener("change", () => {
+    if (recState === "recording" && getEngine() === "webspeech") {
+      clearTimeout(speechRestartTimer);
+      try {
+        speechRec?.stop();
+      } catch (_) {}
+    }
+  });
   el.apiKeyInput?.addEventListener("input", updateEngineStatus);
   el.toggleKeyVisibility?.addEventListener("click", () => {
     if (!el.apiKeyInput) return;
@@ -978,9 +983,7 @@ function bindEvents() {
     const editId = el.editId?.value;
     if (editId) {
       const idx = transactions.findIndex((t) => t.id === editId);
-      if (idx !== -1) {
-        transactions[idx] = { ...transactions[idx], product, bill, received, change };
-      }
+      if (idx !== -1) transactions[idx] = { ...transactions[idx], product, bill, received, change };
     } else {
       transactions.unshift({
         id: `tx_${Date.now()}`,
@@ -1038,6 +1041,5 @@ function bindEvents() {
 
 startClock();
 if (el.dateFilter) el.dateFilter.value = getTodayISO();
-updateEngineStatus();
 bindEvents();
 renderLedgerAndDashboard();
