@@ -1,13 +1,17 @@
 /**
- * MedVoice POS — Non-Blocking Voice Cash Register
+ * MedVoice POS — Zero-Hang Voice Cash Register
  * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
- * - Default: Non-blocking Web Speech API (Marathi mr-IN / Hindi hi-IN / English en-IN)
- * - Optional: ElevenLabs STT (POST /v1/speech-to-text) using UI xi-api-key
+ * - Primary: Non-blocking Web Speech API (mr-IN / hi-IN / en-IN)
+ * - Optional: ElevenLabs STT (UI xi-api-key)
+ * - Optional: sherpa-onnx WASM loader (requires your hosted model/WASM base URL)
  * - One-by-one Transaction Entry queue + Test Parser + Edit/Delete
  */
 
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
+
+// Optional self-hosted sherpa-onnx WASM + model directory (leave blank unless hosted)
+const SHERPA_WASM_BASE_URL = "";
 
 const NON_SPEECH_TAG_RE =
   /^\s*[\[(](?:speaking in foreign language|music|applause|laughter|silence|inaudible|noise|foreign)[\])]\s*$/i;
@@ -35,6 +39,7 @@ let analyser = null;
 let lastVoiceDetectedAt = 0;
 let segmentHadVoice = false;
 let isTranscribing = false;
+let sherpaReady = false;
 
 const el = {
   currentDate: document.getElementById("current-date"),
@@ -83,17 +88,27 @@ function upgradeEngineOptions() {
   const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
   el.sttEngine.innerHTML = "";
 
-  const optBrowser = document.createElement("option");
-  optBrowser.value = "webspeech";
-  optBrowser.textContent = hasWebSpeech
-    ? "Browser Speech API (Fast, No Hang)"
-    : "Browser Speech API (Unavailable on this browser)";
-  el.sttEngine.appendChild(optBrowser);
+  const options = [
+    {
+      value: "webspeech",
+      label: hasWebSpeech ? "Browser Speech API (Recommended)" : "Browser Speech API (Unavailable)"
+    },
+    {
+      value: "elevenlabs",
+      label: "ElevenLabs STT (Use UI API Key)"
+    },
+    {
+      value: "sherpa-onnx",
+      label: SHERPA_WASM_BASE_URL ? "sherpa-onnx WASM (Self-Hosted)" : "sherpa-onnx WASM (Needs Model URL)"
+    }
+  ];
 
-  const optEleven = document.createElement("option");
-  optEleven.value = "elevenlabs";
-  optEleven.textContent = "ElevenLabs STT (Use UI API Key)";
-  el.sttEngine.appendChild(optEleven);
+  options.forEach((o) => {
+    const opt = document.createElement("option");
+    opt.value = o.value;
+    opt.textContent = o.label;
+    el.sttEngine.appendChild(opt);
+  });
 
   el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
 }
@@ -101,12 +116,11 @@ function upgradeEngineOptions() {
 function upgradeLangOptions() {
   if (!el.voiceLang) return;
   el.voiceLang.innerHTML = "";
-  const choices = [
+  [
     { value: "mr-IN", label: "मराठी + English (mr-IN)" },
     { value: "hi-IN", label: "हिन्दी + English (hi-IN)" },
     { value: "en-IN", label: "English / Hinglish (en-IN)" }
-  ];
-  choices.forEach((c) => {
+  ].forEach((c) => {
     const opt = document.createElement("option");
     opt.value = c.value;
     opt.textContent = c.label;
@@ -126,8 +140,7 @@ function injectTestParserButton() {
   testBtn.textContent = "Test Parser";
   testBtn.style.marginRight = "10px";
   testBtn.addEventListener("click", () => {
-    const sample =
-      "Crocin bill eighty received hundred, Dolo bill एकशेवीस दिले दोनशे, Paracetamol 50";
+    const sample = "Crocin bill eighty received hundred, Dolo bill एकशेवीस दिले दोनशे, Paracetamol 50";
     if (el.transcriptInput) el.transcriptInput.value = sample;
     const entries = extractMultipleTransactions(sample);
     if (entries.length) enqueueEntriesOneByOne(entries);
@@ -146,9 +159,16 @@ function getApiKey() {
 
 function updateEngineStatus() {
   if (!el.apiKeyStatus) return;
-  if (getEngine() === "webspeech") {
+  const eng = getEngine();
+  if (eng === "webspeech") {
     el.apiKeyStatus.textContent = "Browser Speech Ready";
     el.apiKeyStatus.classList.add("ready");
+    return;
+  }
+  if (eng === "sherpa-onnx") {
+    const ok = Boolean(SHERPA_WASM_BASE_URL);
+    el.apiKeyStatus.textContent = ok ? "sherpa-onnx Configured" : "Host Model URL First";
+    el.apiKeyStatus.classList.toggle("ready", ok);
     return;
   }
   const hasKey = getApiKey().length > 0;
@@ -292,16 +312,10 @@ function normalizeSpokenNumbers(raw) {
       out.push(tokens[i++]);
       continue;
     }
-    let total = 0,
-      current = 0,
-      consumed = 0,
-      lastUnit = false;
+    let total = 0, current = 0, consumed = 0, lastUnit = false;
     while (i + consumed < tokens.length) {
       const w = tokens[i + consumed];
-      if (
-        (w === "and" || w === "और" || w === "आणि") &&
-        isNumberToken(tokens[i + consumed + 1] || "")
-      ) {
+      if ((w === "and" || w === "और" || w === "आणि") && isNumberToken(tokens[i + consumed + 1] || "")) {
         consumed++;
         continue;
       }
@@ -318,10 +332,9 @@ function normalizeSpokenNumbers(raw) {
         lastUnit = false;
       } else {
         const val = EXACT_NUMBERS[w];
-        current =
-          val >= 20 && val < 100 && lastUnit && current >= 1 && current <= 9
-            ? current * 100 + val
-            : current + val;
+        current = val >= 20 && val < 100 && lastUnit && current >= 1 && current <= 9
+          ? current * 100 + val
+          : current + val;
         lastUnit = val >= 1 && val <= 9;
       }
       consumed++;
@@ -344,37 +357,20 @@ const RECEIVED_KEYWORDS = [
 
 function formatProductName(raw) {
   const cleaned = String(raw || "")
-    .replace(
-      /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i,
-      ""
-    )
+    .replace(/^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i, "")
     .replace(/[,:\-]+$/g, "")
     .trim();
   if (!cleaned) return "General Medicine";
-  return cleaned
-    .split(/\s+/)
-    .map((w) => w.charAt(0).toUpperCase() + w.slice(1))
-    .join(" ");
+  return cleaned.split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
 function extractMultipleTransactions(rawText) {
   const normalized = normalizeSpokenNumbers(rawText);
   if (!normalized.trim()) return [];
-  const clauses = normalized
-    .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\bआणि\b|\band then\b|\bthen\b)\s*/i)
-    .filter(Boolean);
-  const billRe = new RegExp(
-    `(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे|ला)?\\s*(\\d+(?:\\.\\d+)?)`,
-    "i"
-  );
-  const recvRe = new RegExp(
-    `(?:${RECEIVED_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|ने)?\\s*(\\d+(?:\\.\\d+)?)`,
-    "i"
-  );
-  const kwRe = new RegExp(
-    `(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS].sort((a, b) => b.length - a.length).join("|")})`,
-    "i"
-  );
+  const clauses = normalized.split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\bआणि\b|\band then\b|\bthen\b)\s*/i).filter(Boolean);
+  const billRe = new RegExp(`(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे|ला)?\\s*(\\d+(?:\\.\\d+)?)`, "i");
+  const recvRe = new RegExp(`(?:${RECEIVED_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|ने)?\\s*(\\d+(?:\\.\\d+)?)`, "i");
+  const kwRe = new RegExp(`(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS].sort((a, b) => b.length - a.length).join("|")})`, "i");
   const entries = [];
 
   clauses.forEach((part) => {
@@ -400,12 +396,7 @@ function extractMultipleTransactions(rawText) {
       if (!piece) continue;
       if (/^\d+(?:\.\d+)?$/.test(piece)) {
         const val = parseFloat(piece);
-        entries.push({
-          product: formatProductName(label),
-          bill: val,
-          received: val,
-          change: 0
-        });
+        entries.push({ product: formatProductName(label), bill: val, received: val, change: 0 });
         label = "";
       } else {
         label += " " + piece;
@@ -487,7 +478,7 @@ function startWebSpeechLoop() {
   }
 }
 
-// --- ElevenLabs STT (Segmented MediaRecorder with Throttled Meter) ---
+// --- ElevenLabs STT ---
 async function transcribeWithElevenLabs(audioBlob) {
   const apiKey = getApiKey();
   if (!apiKey) {
@@ -511,12 +502,32 @@ async function transcribeWithElevenLabs(audioBlob) {
   return String(data?.text || "").trim();
 }
 
-async function handleElevenLabsSegment(blob) {
+// --- sherpa-onnx WASM Hook (self-hosted runtime + Marathi/Indic model required) ---
+async function ensureSherpaReady() {
+  if (sherpaReady) return true;
+  if (!SHERPA_WASM_BASE_URL) {
+    showAlert("warning", "Set SHERPA_WASM_BASE_URL to your hosted sherpa-onnx WASM + model folder, or use Browser Speech API.");
+    return false;
+  }
+  const res = await fetch(`${SHERPA_WASM_BASE_URL.replace(/\/$/, "")}/sherpa-onnx-asr.js`);
+  if (!res.ok) throw new Error(`sherpa-onnx bundle not found (${res.status})`);
+  sherpaReady = true;
+  return true;
+}
+
+async function handleSegmentedBlob(blob) {
   if (!blob || blob.size < 1200 || !segmentHadVoice || isTranscribing) return;
   isTranscribing = true;
   if (el.entryModeBadge) el.entryModeBadge.textContent = "Transcribing...";
   try {
-    const raw = await transcribeWithElevenLabs(blob);
+    let raw = "";
+    if (getEngine() === "elevenlabs") {
+      raw = await transcribeWithElevenLabs(blob);
+    } else if (getEngine() === "sherpa-onnx") {
+      await ensureSherpaReady();
+      showAlert("warning", "sherpa-onnx runtime check passed; attach your hosted recognizer instance to decode PCM.");
+      return;
+    }
     const clean = raw.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
     if (!clean || isHallucinatedTag(clean)) return;
     if (el.transcriptInput) el.transcriptInput.value = clean;
@@ -524,7 +535,7 @@ async function handleElevenLabsSegment(blob) {
     if (entries.length) enqueueEntriesOneByOne(entries);
     else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
   } catch (err) {
-    showAlert("error", `ElevenLabs STT error: ${err.message}`);
+    showAlert("error", `STT error: ${err.message}`);
   } finally {
     isTranscribing = false;
     if (el.entryModeBadge) el.entryModeBadge.textContent = "One-by-One Queue Ready";
@@ -557,7 +568,7 @@ function startThrottledMeter(stream) {
         el.micHint.textContent = `Recording live — mic input level: ${avg}%. Tap Stop Recording when finished.`;
       }
       if (
-        getEngine() === "elevenlabs" &&
+        getEngine() !== "webspeech" &&
         segmentHadVoice &&
         now - lastVoiceDetectedAt > 1800 &&
         mediaRecorder &&
@@ -603,7 +614,7 @@ function startMediaSegment() {
   rec.onstop = () => {
     const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
     recordedChunks = [];
-    handleElevenLabsSegment(blob);
+    handleSegmentedBlob(blob);
     if (recState === "recording" && mediaStream) startMediaSegment();
     else finishMediaCleanup();
   };
@@ -686,15 +697,19 @@ async function startRecording() {
   if (recState !== "idle") return;
   hideAlert();
 
-  if (getEngine() === "webspeech") {
+  const eng = getEngine();
+  if (eng === "webspeech") {
     recState = "recording";
     setRecordingUI("recording");
     startWebSpeechLoop();
     return;
   }
 
-  if (!getApiKey()) {
+  if (eng === "elevenlabs" && !getApiKey()) {
     showAlert("error", "Enter your ElevenLabs API key above first.");
+    return;
+  }
+  if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) {
     return;
   }
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
