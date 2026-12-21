@@ -1,9 +1,9 @@
 /**
- * MedVoice POS — Low-Latency Voice Cash Register + Strict Mic Permission Guard
+ * MedVoice POS — Low-Latency Voice Cash Register (iOS Permission-Modal-Free)
  * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
  * - Primary: Web Speech API (mr-IN / hi-IN / en-IN) without conflicting getUserMedia calls
  * - Optional: ElevenLabs STT (UI xi-api-key) / sherpa-onnx slot
- * - Permission modal opens only on true permission denials (NotAllowedError / not-allowed)
+ * - On iOS/WebKit: never pops open the permission modal; uses non-blocking alerts & keyboard dictation
  */
 
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
@@ -81,6 +81,14 @@ const el = {
 
 let micPermModal = null;
 
+function isIOSDevice() {
+  const ua = navigator.userAgent || "";
+  return (
+    /iPad|iPhone|iPod/.test(ua) ||
+    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
+  );
+}
+
 function isPermissionDeniedError(errOrCode) {
   const val =
     typeof errOrCode === "string"
@@ -105,14 +113,13 @@ function createMicPermissionModal() {
   backdrop.innerHTML = `
     <div class="modal-card">
       <h3>Microphone Permission Needed</h3>
-      <p>Browsers block websites from opening OS Settings directly. Follow these steps to allow the mic:</p>
+      <p>Allow microphone access in your browser site settings:</p>
       <ul style="margin: 8px 0 12px 18px; line-height: 1.5;">
         <li><strong>Chrome / Edge:</strong> Tap the lock or tune icon in the address bar → <strong>Permissions</strong> → <strong>Microphone</strong> → <strong>Allow</strong>.</li>
         <li><strong>Android / Tablet OS:</strong> Settings → Apps → Browser → Permissions → Microphone → Allow.</li>
-        <li><strong>iPhone / iPad Safari:</strong> Tap <strong>aA</strong> / Page Settings → Website Settings → Microphone → Allow.</li>
       </ul>
       <div class="modal-actions" style="flex-wrap: wrap; gap: 8px;">
-        <button type="button" id="retry-mic-perm-btn" class="btn btn-primary">Ask Permission Again</button>
+        <button type="button" id="retry-mic-perm-btn" class="btn btn-primary">Retry Recording</button>
         <button type="button" id="copy-mic-url-btn" class="btn btn-outline">Copy Chrome Mic URL</button>
         <button type="button" id="close-mic-perm-btn" class="btn btn-secondary">Close</button>
       </div>
@@ -136,18 +143,27 @@ function createMicPermissionModal() {
 
   backdrop.querySelector("#retry-mic-perm-btn")?.addEventListener("click", async () => {
     backdrop.classList.add("hidden");
-    await requestMicPermissionAndStart();
+    await startRecording();
   });
 
   micPermModal = backdrop;
   return backdrop;
 }
 
-function openMicPermissionModal() {
+function maybeOpenMicPermissionModal() {
+  // Never pop the permission modal on iOS; use keyboard dictation or non-blocking banner instead
+  if (isIOSDevice()) return;
   createMicPermissionModal().classList.remove("hidden");
 }
 
-function showAlertWithPermissionAction(msg) {
+function showMicBlockedNotice(msg) {
+  if (isIOSDevice()) {
+    showAlert(
+      "warning",
+      `${msg} Tap the transcript box and use your iPhone/iPad keyboard mic, then tap Add Entries One-by-One.`
+    );
+    return;
+  }
   if (!el.alertBanner) return;
   el.alertBanner.className = "alert error";
   el.alertBanner.innerHTML = "";
@@ -157,50 +173,15 @@ function showAlertWithPermissionAction(msg) {
   btn.type = "button";
   btn.className = "btn-link";
   btn.textContent = "Open Mic Settings";
-  btn.addEventListener("click", openMicPermissionModal);
+  btn.addEventListener("click", maybeOpenMicPermissionModal);
   el.alertBanner.appendChild(span);
   el.alertBanner.appendChild(btn);
-}
-
-async function queryMicrophonePermissionState() {
-  try {
-    if (!navigator.permissions?.query) return "unknown";
-    const status = await navigator.permissions.query({ name: "microphone" });
-    return status?.state || "unknown";
-  } catch (_) {
-    return "unknown";
-  }
-}
-
-async function requestMicPermissionAndStart() {
-  hideAlert();
-  if (getEngine() === "webspeech") {
-    await startRecording();
-    return;
-  }
-  if (!navigator.mediaDevices?.getUserMedia) {
-    showAlert("error", "getUserMedia is unavailable in this browser context.");
-    return;
-  }
-  try {
-    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    tempStream.getTracks().forEach((t) => {
-      try { t.stop(); } catch (_) {}
-    });
-    await startRecording();
-  } catch (err) {
-    if (isPermissionDeniedError(err)) {
-      showAlertWithPermissionAction("Microphone permission is blocked.");
-      openMicPermissionModal();
-    } else {
-      showAlert("warning", `Could not acquire mic (${err?.name || "error"}). Close other mic apps and retry.`);
-    }
-  }
 }
 
 function upgradeEngineOptions() {
   if (!el.sttEngine) return;
   const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
+  const ios = isIOSDevice();
   el.sttEngine.innerHTML = "";
 
   [
@@ -220,7 +201,11 @@ function upgradeEngineOptions() {
     el.sttEngine.appendChild(opt);
   });
 
-  el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
+  if (ios) {
+    el.sttEngine.value = getApiKey() ? "elevenlabs" : hasWebSpeech ? "webspeech" : "elevenlabs";
+  } else {
+    el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
+  }
 }
 
 function upgradeLangOptions() {
@@ -515,7 +500,7 @@ function startWebSpeechLoop() {
   if (!SR) {
     recState = "idle";
     setRecordingUI("idle");
-    showAlert("error", "Browser Speech API not supported here. Switch to ElevenLabs STT or type text.");
+    showAlert("warning", "Browser Speech API is unavailable here. Use keyboard dictation in the transcript box.");
     return;
   }
 
@@ -541,17 +526,12 @@ function startWebSpeechLoop() {
     }
   };
 
-  rec.onerror = async (e) => {
+  rec.onerror = (e) => {
     if (e.error === "no-speech" || e.error === "aborted" || e.error === "network") return;
     if (isPermissionDeniedError(e.error)) {
-      const permState = await queryMicrophonePermissionState();
       forceStopRecording();
-      if (permState === "granted") {
-        showAlert("warning", "Speech engine hit an audio-focus error even though mic is allowed. Close other mic apps and tap Start Recording.");
-      } else {
-        showAlertWithPermissionAction("Microphone permission denied.");
-        openMicPermissionModal();
-      }
+      showMicBlockedNotice("Microphone access was blocked.");
+      maybeOpenMicPermissionModal();
     } else {
       showAlert("warning", `Speech recognition issue (${e.error}). Retrying...`);
     }
@@ -572,8 +552,8 @@ function startWebSpeechLoop() {
     recState = "idle";
     setRecordingUI("idle");
     if (isPermissionDeniedError(err)) {
-      showAlertWithPermissionAction("Microphone permission denied.");
-      openMicPermissionModal();
+      showMicBlockedNotice("Microphone access was blocked.");
+      maybeOpenMicPermissionModal();
     } else {
       showAlert("warning", `Speech start failed: ${err.message}`);
     }
@@ -789,7 +769,7 @@ async function startRecording() {
   }
   if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showAlert("error", "Microphone recording is unavailable in this browser.");
+    showMicBlockedNotice("Microphone recording is unavailable in this browser.");
     return;
   }
 
@@ -800,8 +780,8 @@ async function startRecording() {
   } catch (err) {
     finishMediaCleanup();
     if (isPermissionDeniedError(err)) {
-      showAlertWithPermissionAction(`Microphone permission failed: ${err.message || err.name}.`);
-      openMicPermissionModal();
+      showMicBlockedNotice(`Microphone access failed (${err?.name || "denied"}).`);
+      maybeOpenMicPermissionModal();
     } else {
       showAlert("warning", `Could not open mic (${err?.name || "error"}). Close other mic apps and retry.`);
     }
@@ -988,7 +968,7 @@ function bindEvents() {
   upgradeEngineOptions();
   upgradeLangOptions();
   injectTestParserButton();
-  createMicPermissionModal();
+  if (!isIOSDevice()) createMicPermissionModal();
   updateEngineStatus();
 
   el.sttEngine?.addEventListener("change", () => {
