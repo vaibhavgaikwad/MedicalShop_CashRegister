@@ -1,9 +1,9 @@
 /**
- * MedVoice POS — Low-Latency Voice Cash Register + Mic Permission Modal
+ * MedVoice POS — Low-Latency Voice Cash Register + Strict Mic Permission Guard
  * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
- * - Primary: Fast Web Speech API (mr-IN / hi-IN / en-IN) with immediate onresult queueing
- * - Optional: ElevenLabs STT (UI xi-api-key)
- * - Mic permission modal when access is denied (browsers block direct OS Settings launch)
+ * - Primary: Web Speech API (mr-IN / hi-IN / en-IN) without conflicting getUserMedia calls
+ * - Optional: ElevenLabs STT (UI xi-api-key) / sherpa-onnx slot
+ * - Permission modal opens only on true permission denials (NotAllowedError / not-allowed)
  */
 
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
@@ -81,6 +81,19 @@ const el = {
 
 let micPermModal = null;
 
+function isPermissionDeniedError(errOrCode) {
+  const val =
+    typeof errOrCode === "string"
+      ? errOrCode
+      : errOrCode?.name || errOrCode?.error || "";
+  return (
+    val === "NotAllowedError" ||
+    val === "PermissionDeniedError" ||
+    val === "not-allowed" ||
+    val === "service-not-allowed"
+  );
+}
+
 function createMicPermissionModal() {
   if (micPermModal) return micPermModal;
 
@@ -134,24 +147,6 @@ function openMicPermissionModal() {
   createMicPermissionModal().classList.remove("hidden");
 }
 
-async function requestMicPermissionAndStart() {
-  hideAlert();
-  if (!navigator.mediaDevices?.getUserMedia) {
-    openMicPermissionModal();
-    return;
-  }
-  try {
-    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
-    tempStream.getTracks().forEach((t) => {
-      try { t.stop(); } catch (_) {}
-    });
-    await startRecording();
-  } catch (_) {
-    showAlertWithPermissionAction("Microphone permission is blocked. Open settings steps to allow it.");
-    openMicPermissionModal();
-  }
-}
-
 function showAlertWithPermissionAction(msg) {
   if (!el.alertBanner) return;
   el.alertBanner.className = "alert error";
@@ -165,6 +160,42 @@ function showAlertWithPermissionAction(msg) {
   btn.addEventListener("click", openMicPermissionModal);
   el.alertBanner.appendChild(span);
   el.alertBanner.appendChild(btn);
+}
+
+async function queryMicrophonePermissionState() {
+  try {
+    if (!navigator.permissions?.query) return "unknown";
+    const status = await navigator.permissions.query({ name: "microphone" });
+    return status?.state || "unknown";
+  } catch (_) {
+    return "unknown";
+  }
+}
+
+async function requestMicPermissionAndStart() {
+  hideAlert();
+  if (getEngine() === "webspeech") {
+    await startRecording();
+    return;
+  }
+  if (!navigator.mediaDevices?.getUserMedia) {
+    showAlert("error", "getUserMedia is unavailable in this browser context.");
+    return;
+  }
+  try {
+    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    tempStream.getTracks().forEach((t) => {
+      try { t.stop(); } catch (_) {}
+    });
+    await startRecording();
+  } catch (err) {
+    if (isPermissionDeniedError(err)) {
+      showAlertWithPermissionAction("Microphone permission is blocked.");
+      openMicPermissionModal();
+    } else {
+      showAlert("warning", `Could not acquire mic (${err?.name || "error"}). Close other mic apps and retry.`);
+    }
+  }
 }
 
 function upgradeEngineOptions() {
@@ -478,7 +509,7 @@ function acceptFinalTranscript(rawText) {
   else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
 }
 
-// --- Fast Web Speech API ---
+// --- Fast Web Speech API (No concurrent getUserMedia) ---
 function startWebSpeechLoop() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
@@ -510,12 +541,19 @@ function startWebSpeechLoop() {
     }
   };
 
-  rec.onerror = (e) => {
+  rec.onerror = async (e) => {
     if (e.error === "no-speech" || e.error === "aborted" || e.error === "network") return;
-    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
+    if (isPermissionDeniedError(e.error)) {
+      const permState = await queryMicrophonePermissionState();
       forceStopRecording();
-      showAlertWithPermissionAction("Microphone permission denied.");
-      openMicPermissionModal();
+      if (permState === "granted") {
+        showAlert("warning", "Speech engine hit an audio-focus error even though mic is allowed. Close other mic apps and tap Start Recording.");
+      } else {
+        showAlertWithPermissionAction("Microphone permission denied.");
+        openMicPermissionModal();
+      }
+    } else {
+      showAlert("warning", `Speech recognition issue (${e.error}). Retrying...`);
     }
   };
 
@@ -533,7 +571,12 @@ function startWebSpeechLoop() {
   } catch (err) {
     recState = "idle";
     setRecordingUI("idle");
-    showAlert("error", `Speech start failed: ${err.message}`);
+    if (isPermissionDeniedError(err)) {
+      showAlertWithPermissionAction("Microphone permission denied.");
+      openMicPermissionModal();
+    } else {
+      showAlert("warning", `Speech start failed: ${err.message}`);
+    }
   }
 }
 
@@ -746,8 +789,7 @@ async function startRecording() {
   }
   if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showAlertWithPermissionAction("Microphone recording is unavailable in this browser.");
-    openMicPermissionModal();
+    showAlert("error", "Microphone recording is unavailable in this browser.");
     return;
   }
 
@@ -757,8 +799,12 @@ async function startRecording() {
     });
   } catch (err) {
     finishMediaCleanup();
-    showAlertWithPermissionAction(`Microphone permission failed: ${err.message || err.name}.`);
-    openMicPermissionModal();
+    if (isPermissionDeniedError(err)) {
+      showAlertWithPermissionAction(`Microphone permission failed: ${err.message || err.name}.`);
+      openMicPermissionModal();
+    } else {
+      showAlert("warning", `Could not open mic (${err?.name || "error"}). Close other mic apps and retry.`);
+    }
     return;
   }
 
