@@ -1,16 +1,13 @@
 /**
- * MedVoice POS — Zero-Hang Voice Cash Register
+ * MedVoice POS — Low-Latency Voice Cash Register + Mic Permission Modal
  * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
- * - Primary: Non-blocking Web Speech API (mr-IN / hi-IN / en-IN)
+ * - Primary: Fast Web Speech API (mr-IN / hi-IN / en-IN) with immediate onresult queueing
  * - Optional: ElevenLabs STT (UI xi-api-key)
- * - Optional: sherpa-onnx WASM loader (requires your hosted model/WASM base URL)
- * - One-by-one Transaction Entry queue + Test Parser + Edit/Delete
+ * - Mic permission modal when access is denied (browsers block direct OS Settings launch)
  */
 
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
-
-// Optional self-hosted sherpa-onnx WASM + model directory (leave blank unless hosted)
 const SHERPA_WASM_BASE_URL = "";
 
 const NON_SPEECH_TAG_RE =
@@ -22,12 +19,11 @@ let queueTotalCount = 0;
 let isProcessingQueue = false;
 let queueTimer = null;
 
-// Recording state: "idle" | "recording" | "stopping"
 let recState = "idle";
 let speechRec = null;
 let speechRestartTimer = null;
-let lastSpeechTurnText = "";
-let lastSpeechTurnAt = 0;
+let processedFinalChunks = new Set();
+let processedClearTimer = null;
 
 let mediaStream = null;
 let mediaRecorder = null;
@@ -83,27 +79,110 @@ const el = {
   confirmClearBtn: document.getElementById("confirm-clear-btn")
 };
 
+let micPermModal = null;
+
+function createMicPermissionModal() {
+  if (micPermModal) return micPermModal;
+
+  const backdrop = document.createElement("div");
+  backdrop.id = "mic-permission-modal";
+  backdrop.className = "modal-backdrop hidden";
+  backdrop.setAttribute("role", "dialog");
+  backdrop.setAttribute("aria-modal", "true");
+  backdrop.innerHTML = `
+    <div class="modal-card">
+      <h3>Microphone Permission Needed</h3>
+      <p>Browsers block websites from opening OS Settings directly. Follow these steps to allow the mic:</p>
+      <ul style="margin: 8px 0 12px 18px; line-height: 1.5;">
+        <li><strong>Chrome / Edge:</strong> Tap the lock or tune icon in the address bar → <strong>Permissions</strong> → <strong>Microphone</strong> → <strong>Allow</strong>.</li>
+        <li><strong>Android / Tablet OS:</strong> Settings → Apps → Browser → Permissions → Microphone → Allow.</li>
+        <li><strong>iPhone / iPad Safari:</strong> Tap <strong>aA</strong> / Page Settings → Website Settings → Microphone → Allow.</li>
+      </ul>
+      <div class="modal-actions" style="flex-wrap: wrap; gap: 8px;">
+        <button type="button" id="retry-mic-perm-btn" class="btn btn-primary">Ask Permission Again</button>
+        <button type="button" id="copy-mic-url-btn" class="btn btn-outline">Copy Chrome Mic URL</button>
+        <button type="button" id="close-mic-perm-btn" class="btn btn-secondary">Close</button>
+      </div>
+    </div>
+  `;
+  document.body.appendChild(backdrop);
+
+  backdrop.querySelector("#close-mic-perm-btn")?.addEventListener("click", () => {
+    backdrop.classList.add("hidden");
+  });
+
+  backdrop.querySelector("#copy-mic-url-btn")?.addEventListener("click", async () => {
+    const url = "chrome://settings/content/microphone";
+    try {
+      await navigator.clipboard?.writeText(url);
+      showAlert("success", `Copied ${url} — paste it into a new browser tab.`);
+    } catch (_) {
+      showAlert("warning", `Open a new tab and go to ${url}`);
+    }
+  });
+
+  backdrop.querySelector("#retry-mic-perm-btn")?.addEventListener("click", async () => {
+    backdrop.classList.add("hidden");
+    await requestMicPermissionAndStart();
+  });
+
+  micPermModal = backdrop;
+  return backdrop;
+}
+
+function openMicPermissionModal() {
+  createMicPermissionModal().classList.remove("hidden");
+}
+
+async function requestMicPermissionAndStart() {
+  hideAlert();
+  if (!navigator.mediaDevices?.getUserMedia) {
+    openMicPermissionModal();
+    return;
+  }
+  try {
+    const tempStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+    tempStream.getTracks().forEach((t) => {
+      try { t.stop(); } catch (_) {}
+    });
+    await startRecording();
+  } catch (_) {
+    showAlertWithPermissionAction("Microphone permission is blocked. Open settings steps to allow it.");
+    openMicPermissionModal();
+  }
+}
+
+function showAlertWithPermissionAction(msg) {
+  if (!el.alertBanner) return;
+  el.alertBanner.className = "alert error";
+  el.alertBanner.innerHTML = "";
+  const span = document.createElement("span");
+  span.textContent = msg + " ";
+  const btn = document.createElement("button");
+  btn.type = "button";
+  btn.className = "btn-link";
+  btn.textContent = "Open Mic Settings";
+  btn.addEventListener("click", openMicPermissionModal);
+  el.alertBanner.appendChild(span);
+  el.alertBanner.appendChild(btn);
+}
+
 function upgradeEngineOptions() {
   if (!el.sttEngine) return;
   const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
   el.sttEngine.innerHTML = "";
 
-  const options = [
+  [
     {
       value: "webspeech",
-      label: hasWebSpeech ? "Browser Speech API (Recommended)" : "Browser Speech API (Unavailable)"
+      label: hasWebSpeech ? "Browser Speech API (Fastest)" : "Browser Speech API (Unavailable)"
     },
-    {
-      value: "elevenlabs",
-      label: "ElevenLabs STT (Use UI API Key)"
-    },
+    { value: "elevenlabs", label: "ElevenLabs STT (Use UI API Key)" },
     {
       value: "sherpa-onnx",
       label: SHERPA_WASM_BASE_URL ? "sherpa-onnx WASM (Self-Hosted)" : "sherpa-onnx WASM (Needs Model URL)"
     }
-  ];
-
-  options.forEach((o) => {
+  ].forEach((o) => {
     const opt = document.createElement("option");
     opt.value = o.value;
     opt.textContent = o.label;
@@ -197,18 +276,12 @@ function startClock() {
     const now = new Date();
     if (el.currentDate) {
       el.currentDate.textContent = now.toLocaleDateString("en-IN", {
-        weekday: "short",
-        day: "2-digit",
-        month: "short",
-        year: "numeric"
+        weekday: "short", day: "2-digit", month: "short", year: "numeric"
       });
     }
     if (el.currentTime) {
       el.currentTime.textContent = now.toLocaleTimeString("en-US", {
-        hour: "2-digit",
-        minute: "2-digit",
-        second: "2-digit",
-        hour12: true
+        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true
       });
     }
   };
@@ -218,38 +291,24 @@ function startClock() {
 
 // --- Marathi + Hindi + English Spoken Number Parser ---
 const EXACT_NUMBERS = {
-  "सव्वाशे": 125, savvashe: 125,
-  "दीडशे": 150, didshe: 150, deedshe: 150,
-  "पावणेदोनशे": 175, "सव्वादोनशे": 225,
-  "अडीचशे": 250, adichshe: 250,
-  "पावणेतीनशे": 275, "सव्वातीनशे": 325,
-  "साडेतीनशे": 350, "साडेचारशे": 450, "साडेपाचशे": 550,
-  zero: 0, "शून्य": 0, shunya: 0,
-  one: 1, "एक": 1, ek: 1,
-  two: 2, "दोन": 2, "दो": 2, don: 2, do: 2,
-  three: 3, "तीन": 3, teen: 3, tin: 3,
-  four: 4, "चार": 4, char: 4,
-  five: 5, "पाच": 5, "पांच": 5, "पाँच": 5, panch: 5,
-  six: 6, "सहा": 6, "छह": 6, saha: 6,
-  seven: 7, "सात": 7, sat: 7,
-  eight: 8, "आठ": 8, ath: 8,
-  nine: 9, "नऊ": 9, "नौ": 9, nau: 9,
-  ten: 10, "दहा": 10, "दस": 10,
-  eleven: 11, "अकरा": 11, "ग्यारह": 11,
-  twelve: 12, "बारा": 12, "बारह": 12,
-  thirteen: 13, "तेरा": 13, "तेरह": 13,
-  fourteen: 14, "चौदा": 14, "चौदह": 14,
-  fifteen: 15, "पंधरा": 15, "पंद्रह": 15,
-  sixteen: 16, "सोळा": 16, "सोलह": 16,
-  seventeen: 17, "सतरा": 17, "सत्रह": 17,
-  eighteen: 18, "अठरा": 18, "अठारह": 18,
-  nineteen: 19, "एकोणीस": 19, "उन्नीस": 19,
+  "सव्वाशे": 125, savvashe: 125, "दीडशे": 150, didshe: 150, deedshe: 150,
+  "पावणेदोनशे": 175, "सव्वादोनशे": 225, "अडीचशे": 250, adichshe: 250,
+  "पावणेतीनशे": 275, "सव्वातीनशे": 325, "साडेतीनशे": 350, "साडेचारशे": 450, "साडेपाचशे": 550,
+  zero: 0, "शून्य": 0, shunya: 0, one: 1, "एक": 1, ek: 1,
+  two: 2, "दोन": 2, "दो": 2, don: 2, do: 2, three: 3, "तीन": 3, teen: 3, tin: 3,
+  four: 4, "चार": 4, char: 4, five: 5, "पाच": 5, "पांच": 5, "पाँच": 5, panch: 5,
+  six: 6, "सहा": 6, "छह": 6, saha: 6, seven: 7, "सात": 7, sat: 7,
+  eight: 8, "आठ": 8, ath: 8, nine: 9, "नऊ": 9, "नौ": 9, nau: 9,
+  ten: 10, "दहा": 10, "दस": 10, eleven: 11, "अकरा": 11, "ग्यारह": 11,
+  twelve: 12, "बारा": 12, "बारह": 12, thirteen: 13, "तेरा": 13, "तेरह": 13,
+  fourteen: 14, "चौदा": 14, "चौदह": 14, fifteen: 15, "पंधरा": 15, "पंद्रह": 15,
+  sixteen: 16, "सोळा": 16, "सोलह": 16, seventeen: 17, "सतरा": 17, "सत्रह": 17,
+  eighteen: 18, "अठरा": 18, "अठारह": 18, nineteen: 19, "एकोणीस": 19, "उन्नीस": 19,
   twenty: 20, "वीस": 20, "बीस": 20, vis: 20, vees: 20,
   "एकवीस": 21, "बावीस": 22, "तेवीस": 23, "चोवीस": 24,
   "पंचवीस": 25, "पच्चीस": 25, panchavis: 25, pachis: 25,
   "सव्वीस": 26, "सत्तावीस": 27, "अठ्ठावीस": 28, "एकोणतीस": 29,
-  thirty: 30, "तीस": 30, tis: 30,
-  "एकतीस": 31, "बत्तीस": 32, "तेत्तीस": 33, "चौतीस": 34,
+  thirty: 30, "तीस": 30, tis: 30, "एकतीस": 31, "बत्तीस": 32, "तेत्तीस": 33, "चौतीस": 34,
   "पस्तीस": 35, "पैंतीस": 35, "छत्तीस": 36, "सदतीस": 37, "अडतीस": 38, "एकोणचाळीस": 39,
   forty: 40, fourty: 40, "चाळीस": 40, "चालीस": 40, chalis: 40,
   "एक्केचाळीस": 41, "बेचाळीस": 42, "त्रेचाळीस": 43, "चव्वेचाळीस": 44,
@@ -257,11 +316,9 @@ const EXACT_NUMBERS = {
   fifty: 50, "पन्नास": 50, "पचास": 50, pannas: 50, panchas: 50,
   "एक्कावन्न": 51, "बावन्न": 52, "त्रेपन्न": 53, "चोपन्न": 54, "पंचावन्न": 55,
   "छप्पन्न": 56, "सत्तावन्न": 57, "अठ्ठावन्न": 58, "एकोणसाठ": 59,
-  sixty: 60, "साठ": 60, sath: 60,
-  "एकसष्ट": 61, "बासष्ट": 62, "त्रेसष्ट": 63, "चौसष्ट": 64,
+  sixty: 60, "साठ": 60, sath: 60, "एकसष्ट": 61, "बासष्ट": 62, "त्रेसष्ट": 63, "चौसष्ट": 64,
   "पासष्ट": 65, "सहासष्ट": 66, "सदुसष्ट": 67, "अडुसष्ट": 68, "एकोणसत्तर": 69,
-  seventy: 70, "सत्तर": 70, sattar: 70,
-  "एक्काहत्तर": 71, "बहात्तर": 72, "त्र्याहत्तर": 73,
+  seventy: 70, "सत्तर": 70, sattar: 70, "एक्काहत्तर": 71, "बहात्तर": 72, "त्र्याहत्तर": 73,
   "पंच्याहत्तर": 75, "शहात्तर": 76, "सत्त्याहत्तर": 77, "अठ्ठ्याहत्तर": 78, "एकोणऐंशी": 79,
   eighty: 80, "ऐंशी": 80, "अस्सी": 80, ainshi: 80, assi: 80,
   "एक्याऐंशी": 81, "ब्याऐंशी": 82, "त्र्याऐंशी": 83, "पंच्याऐंशी": 85, "एकोणनव्वद": 89,
@@ -270,15 +327,9 @@ const EXACT_NUMBERS = {
 };
 
 const FIXED_HUNDREDS = {
-  "एकशे": 100, ekashe: 100,
-  "दोनशे": 200, donashe: 200,
-  "तीनशे": 300, tinshe: 300,
-  "चारशे": 400, charshe: 400,
-  "पाचशे": 500, "पाचसे": 500, "पाँचशे": 500, panchashe: 500,
-  "सहाशे": 600, sahashe: 600,
-  "सातशे": 700, satshe: 700,
-  "आठशे": 800, athshes: 800,
-  "नऊशे": 900, naushe: 900
+  "एकशे": 100, ekashe: 100, "दोनशे": 200, donashe: 200, "तीनशे": 300, tinshe: 300,
+  "चारशे": 400, charshe: 400, "पाचशे": 500, "पाचसे": 500, "पाँचशे": 500, panchashe: 500,
+  "सहाशे": 600, sahashe: 600, "सातशे": 700, satshe: 700, "आठशे": 800, athshes: 800, "नऊशे": 900, naushe: 900
 };
 const HUNDRED_TOKENS = new Set(["hundred", "शंभर", "सौ", "शे", "sau", "she"]);
 const THOUSAND_TOKENS = new Set(["thousand", "हजार", "हज़ार", "hajar"]);
@@ -383,9 +434,7 @@ function extractMultipleTransactions(rawText) {
       const received = rMatch ? parseFloat(rMatch[1]) : bill;
       entries.push({
         product: formatProductName(part.split(kwRe)[0] || ""),
-        bill,
-        received,
-        change: Number((received - bill).toFixed(2))
+        bill, received, change: Number((received - bill).toFixed(2))
       });
       return;
     }
@@ -413,7 +462,23 @@ function isHallucinatedTag(text) {
   return cleaned.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim().length === 0;
 }
 
-// --- Non-Blocking Browser Speech API ---
+function acceptFinalTranscript(rawText) {
+  const clean = String(rawText || "").replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+  if (!clean || isHallucinatedTag(clean)) return;
+
+  const key = clean.toLowerCase();
+  if (processedFinalChunks.has(key)) return;
+  processedFinalChunks.add(key);
+  clearTimeout(processedClearTimer);
+  processedClearTimer = setTimeout(() => processedFinalChunks.clear(), 2500);
+
+  if (el.transcriptInput) el.transcriptInput.value = clean;
+  const entries = extractMultipleTransactions(clean);
+  if (entries.length) enqueueEntriesOneByOne(entries);
+  else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
+}
+
+// --- Fast Web Speech API ---
 function startWebSpeechLoop() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
@@ -426,43 +491,37 @@ function startWebSpeechLoop() {
   clearTimeout(speechRestartTimer);
   const rec = new SR();
   speechRec = rec;
-  rec.continuous = false;
+  rec.continuous = true;
   rec.interimResults = true;
   rec.maxAlternatives = 1;
   rec.lang = (el.voiceLang && el.voiceLang.value) || "mr-IN";
 
-  let turnFinal = "";
   rec.onresult = (event) => {
     let interim = "";
     for (let i = event.resultIndex; i < event.results.length; i++) {
-      const txt = event.results[i][0].transcript;
-      if (event.results[i].isFinal) turnFinal += " " + txt;
-      else interim += txt;
+      const res = event.results[i];
+      const txt = res[0].transcript;
+      if (res.isFinal) acceptFinalTranscript(txt);
+      else interim += " " + txt;
     }
-    const shown = (turnFinal || interim).trim();
-    if (shown && el.transcriptInput) el.transcriptInput.value = shown;
+    const shown = interim.trim();
+    if (shown && el.transcriptInput && !isProcessingQueue) {
+      el.transcriptInput.value = shown;
+    }
   };
 
   rec.onerror = (e) => {
     if (e.error === "no-speech" || e.error === "aborted" || e.error === "network") return;
     if (e.error === "not-allowed" || e.error === "service-not-allowed") {
       forceStopRecording();
-      showAlert("error", "Microphone permission denied in browser settings.");
+      showAlertWithPermissionAction("Microphone permission denied.");
+      openMicPermissionModal();
     }
   };
 
   rec.onend = () => {
-    const clean = turnFinal.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").trim();
-    const now = Date.now();
-    if (clean && !isHallucinatedTag(clean) && (clean !== lastSpeechTurnText || now - lastSpeechTurnAt > 3000)) {
-      lastSpeechTurnText = clean;
-      lastSpeechTurnAt = now;
-      const entries = extractMultipleTransactions(clean);
-      if (entries.length) enqueueEntriesOneByOne(entries);
-      else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
-    }
     if (recState === "recording") {
-      speechRestartTimer = setTimeout(startWebSpeechLoop, 220);
+      speechRestartTimer = setTimeout(startWebSpeechLoop, 60);
     } else {
       recState = "idle";
       setRecordingUI("idle");
@@ -478,7 +537,7 @@ function startWebSpeechLoop() {
   }
 }
 
-// --- ElevenLabs STT ---
+// --- ElevenLabs STT & Optional sherpa-onnx ---
 async function transcribeWithElevenLabs(audioBlob) {
   const apiKey = getApiKey();
   if (!apiKey) {
@@ -502,7 +561,6 @@ async function transcribeWithElevenLabs(audioBlob) {
   return String(data?.text || "").trim();
 }
 
-// --- sherpa-onnx WASM Hook (self-hosted runtime + Marathi/Indic model required) ---
 async function ensureSherpaReady() {
   if (sherpaReady) return true;
   if (!SHERPA_WASM_BASE_URL) {
@@ -528,12 +586,7 @@ async function handleSegmentedBlob(blob) {
       showAlert("warning", "sherpa-onnx runtime check passed; attach your hosted recognizer instance to decode PCM.");
       return;
     }
-    const clean = raw.replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
-    if (!clean || isHallucinatedTag(clean)) return;
-    if (el.transcriptInput) el.transcriptInput.value = clean;
-    const entries = extractMultipleTransactions(clean);
-    if (entries.length) enqueueEntriesOneByOne(entries);
-    else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
+    acceptFinalTranscript(raw);
   } catch (err) {
     showAlert("error", `STT error: ${err.message}`);
   } finally {
@@ -565,19 +618,16 @@ function startThrottledMeter(stream) {
         segmentHadVoice = true;
       }
       if (el.micHint) {
-        el.micHint.textContent = `Recording live — mic input level: ${avg}%. Tap Stop Recording when finished.`;
+        el.micHint.textContent = `Recording live — mic level: ${avg}%. Tap Stop Recording when finished.`;
       }
       if (
-        getEngine() !== "webspeech" &&
         segmentHadVoice &&
-        now - lastVoiceDetectedAt > 1800 &&
+        now - lastVoiceDetectedAt > 1100 &&
         mediaRecorder &&
         mediaRecorder.state === "recording"
       ) {
         clearTimeout(segmentTimer);
-        try {
-          mediaRecorder.stop();
-        } catch (_) {}
+        try { mediaRecorder.stop(); } catch (_) {}
       }
     }, 250);
   } catch (_) {}
@@ -608,9 +658,7 @@ function startMediaSegment() {
   const rec = mime ? new MediaRecorder(mediaStream, { mimeType: mime }) : new MediaRecorder(mediaStream);
   mediaRecorder = rec;
 
-  rec.ondataavailable = (e) => {
-    if (e.data && e.data.size > 0) recordedChunks.push(e.data);
-  };
+  rec.ondataavailable = (e) => { if (e.data && e.data.size > 0) recordedChunks.push(e.data); };
   rec.onstop = () => {
     const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
     recordedChunks = [];
@@ -619,24 +667,18 @@ function startMediaSegment() {
     else finishMediaCleanup();
   };
 
-  rec.start(500);
+  rec.start(400);
   clearTimeout(segmentTimer);
   segmentTimer = setTimeout(() => {
     if (recState === "recording" && mediaRecorder && mediaRecorder.state === "recording") {
-      try {
-        mediaRecorder.stop();
-      } catch (_) {}
+      try { mediaRecorder.stop(); } catch (_) {}
     }
-  }, 8000);
+  }, 5500);
 }
 
 function finishMediaCleanup() {
   if (mediaStream) {
-    mediaStream.getTracks().forEach((t) => {
-      try {
-        t.stop();
-      } catch (_) {}
-    });
+    mediaStream.getTracks().forEach((t) => { try { t.stop(); } catch (_) {} });
     mediaStream = null;
   }
   mediaRecorder = null;
@@ -668,22 +710,14 @@ function forceStopRecording() {
     const r = speechRec;
     speechRec = null;
     r.onend = null;
-    try {
-      r.stop();
-    } catch (_) {}
+    try { r.stop(); } catch (_) {}
   }
 
   if (mediaRecorder && mediaRecorder.state !== "inactive") {
     const mr = mediaRecorder;
     mediaRecorder = null;
-    try {
-      mr.stop();
-    } catch (_) {
-      finishMediaCleanup();
-    }
-    setTimeout(() => {
-      if (recState === "stopping") finishMediaCleanup();
-    }, 600);
+    try { mr.stop(); } catch (_) { finishMediaCleanup(); }
+    setTimeout(() => { if (recState === "stopping") finishMediaCleanup(); }, 500);
   } else {
     finishMediaCleanup();
   }
@@ -701,6 +735,7 @@ async function startRecording() {
   if (eng === "webspeech") {
     recState = "recording";
     setRecordingUI("recording");
+    if (el.micHint) el.micHint.textContent = "Listening live — speak clearly. Tap Stop Recording when finished.";
     startWebSpeechLoop();
     return;
   }
@@ -709,11 +744,10 @@ async function startRecording() {
     showAlert("error", "Enter your ElevenLabs API key above first.");
     return;
   }
-  if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) {
-    return;
-  }
+  if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showAlert("error", "Microphone recording is unavailable in this browser.");
+    showAlertWithPermissionAction("Microphone recording is unavailable in this browser.");
+    openMicPermissionModal();
     return;
   }
 
@@ -723,7 +757,8 @@ async function startRecording() {
     });
   } catch (err) {
     finishMediaCleanup();
-    showAlert("error", `Microphone permission failed: ${err.message || err.name}`);
+    showAlertWithPermissionAction(`Microphone permission failed: ${err.message || err.name}.`);
+    openMicPermissionModal();
     return;
   }
 
@@ -737,8 +772,7 @@ async function startRecording() {
 function populateEntryCard(item, step, total) {
   if (el.editId) el.editId.value = "";
   if (el.entryCardTitle) {
-    el.entryCardTitle.textContent =
-      total > 1 ? `Transaction Entry (${step} of ${total})` : "Transaction Entry";
+    el.entryCardTitle.textContent = total > 1 ? `Transaction Entry (${step} of ${total})` : "Transaction Entry";
   }
   if (el.fieldProduct) el.fieldProduct.value = item.product;
   if (el.fieldBill) el.fieldBill.value = item.bill;
@@ -767,7 +801,7 @@ function processNextQueuedEntry() {
 
   if (item.received < item.bill) {
     showAlert("warning", `Entry ${step}: Amount received is less than bill amount (${item.product})`);
-    queueTimer = setTimeout(processNextQueuedEntry, 800);
+    queueTimer = setTimeout(processNextQueuedEntry, 350);
     return;
   }
 
@@ -782,8 +816,9 @@ function processNextQueuedEntry() {
   };
   transactions.unshift(tx);
   renderLedgerAndDashboard();
-  showAlert("success", `Added to History (${step}): ${tx.product} | Bill: ₹${tx.bill} | Change: ₹${tx.change}`);
+  showAlert("success", `Added (${step}): ${tx.product} | Bill: ₹${tx.bill} | Change: ₹${tx.change}`);
 
+  const nextDelay = entryQueue.length ? 180 : 450;
   queueTimer = setTimeout(() => {
     if (entryQueue.length) processNextQueuedEntry();
     else {
@@ -791,7 +826,7 @@ function processNextQueuedEntry() {
       queueTotalCount = 0;
       if (!el.editId?.value) clearEntryForm(false);
     }
-  }, 800);
+  }, nextDelay);
 }
 
 function recalculateChangeAndValidate(showErrors = true) {
@@ -807,22 +842,10 @@ function recalculateChangeAndValidate(showErrors = true) {
       el.fieldChange.classList.remove("negative");
     }
   }
-  if (!showErrors) {
-    hideAlert();
-    return !Number.isNaN(bill) && !Number.isNaN(received) && received >= bill;
-  }
-  if (Number.isNaN(bill)) {
-    showAlert("error", "Bill amount not found");
-    return false;
-  }
-  if (Number.isNaN(received)) {
-    showAlert("error", "Received amount not found");
-    return false;
-  }
-  if (received < bill) {
-    showAlert("warning", "Amount received is less than bill amount");
-    return false;
-  }
+  if (!showErrors) { hideAlert(); return !Number.isNaN(bill) && !Number.isNaN(received) && received >= bill; }
+  if (Number.isNaN(bill)) { showAlert("error", "Bill amount not found"); return false; }
+  if (Number.isNaN(received)) { showAlert("error", "Received amount not found"); return false; }
+  if (received < bill) { showAlert("warning", "Amount received is less than bill amount"); return false; }
   hideAlert();
   return true;
 }
@@ -840,28 +863,19 @@ function hideAlert() {
 
 function clearEntryForm(clearAlert = true) {
   clearTimeout(queueTimer);
-  entryQueue = [];
-  queueTotalCount = 0;
-  isProcessingQueue = false;
+  entryQueue = []; queueTotalCount = 0; isProcessingQueue = false;
   if (el.editId) el.editId.value = "";
   if (el.entryCardTitle) el.entryCardTitle.textContent = "Transaction Entry";
   if (el.fieldProduct) el.fieldProduct.value = "";
   if (el.fieldBill) el.fieldBill.value = "";
   if (el.fieldReceived) el.fieldReceived.value = "";
-  if (el.fieldChange) {
-    el.fieldChange.value = "";
-    el.fieldChange.classList.remove("negative");
-  }
+  if (el.fieldChange) { el.fieldChange.value = ""; el.fieldChange.classList.remove("negative"); }
   if (el.transcriptInput) el.transcriptInput.value = "";
   if (clearAlert) hideAlert();
 }
 
 function escapeHTML(str) {
-  return String(str)
-    .replace(/&/g, "&amp;")
-    .replace(/</g, "&lt;")
-    .replace(/>/g, "&gt;")
-    .replace(/"/g, "&quot;");
+  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
 function formatINR(n) {
@@ -871,9 +885,7 @@ function formatINR(n) {
 function renderLedgerAndDashboard() {
   const dateVal = el.dateFilter?.value || "";
   const q = (el.searchInput?.value || "").trim().toLowerCase();
-  const rows = transactions.filter(
-    (t) => (!dateVal || t.date === dateVal) && (!q || t.product.toLowerCase().includes(q))
-  );
+  const rows = transactions.filter((t) => (!dateVal || t.date === dateVal) && (!q || t.product.toLowerCase().includes(q)));
 
   const sales = rows.reduce((s, t) => s + Number(t.bill), 0);
   const recv = rows.reduce((s, t) => s + Number(t.received), 0);
@@ -907,35 +919,19 @@ function renderLedgerAndDashboard() {
 }
 
 function exportToExcel() {
-  if (typeof XLSX === "undefined") {
-    showAlert("error", "SheetJS not loaded.");
-    return;
-  }
+  if (typeof XLSX === "undefined") { showAlert("error", "SheetJS not loaded."); return; }
   const target = el.dateFilter?.value || getTodayISO();
   const rows = transactions.filter((t) => t.date === target);
-  if (!rows.length) {
-    showAlert("warning", `No transactions for ${target}.`);
-    return;
-  }
+  if (!rows.length) { showAlert("warning", `No transactions for ${target}.`); return; }
   const sheetRows = rows.map((t) => ({
-    Date: t.date,
-    Time: t.time,
-    Product: t.product,
-    "Bill Amount": t.bill,
-    "Received Amount": t.received,
-    Change: t.change
+    Date: t.date, Time: t.time, Product: t.product, "Bill Amount": t.bill, "Received Amount": t.received, Change: t.change
   }));
-  sheetRows.push(
-    {},
-    {
-      Date: "TOTALS",
-      Time: "",
-      Product: `Total Transactions: ${rows.length}`,
-      "Bill Amount": rows.reduce((s, t) => s + t.bill, 0),
-      "Received Amount": rows.reduce((s, t) => s + t.received, 0),
-      Change: rows.reduce((s, t) => s + t.change, 0)
-    }
-  );
+  sheetRows.push({}, {
+    Date: "TOTALS", Time: "", Product: `Total Transactions: ${rows.length}`,
+    "Bill Amount": rows.reduce((s, t) => s + t.bill, 0),
+    "Received Amount": rows.reduce((s, t) => s + t.received, 0),
+    Change: rows.reduce((s, t) => s + t.change, 0)
+  });
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheetRows), "Daily Cash Register");
   const [y, m, d] = target.split("-");
@@ -946,6 +942,7 @@ function bindEvents() {
   upgradeEngineOptions();
   upgradeLangOptions();
   injectTestParserButton();
+  createMicPermissionModal();
   updateEngineStatus();
 
   el.sttEngine?.addEventListener("change", () => {
@@ -955,9 +952,7 @@ function bindEvents() {
   el.voiceLang?.addEventListener("change", () => {
     if (recState === "recording" && getEngine() === "webspeech") {
       clearTimeout(speechRestartTimer);
-      try {
-        speechRec?.stop();
-      } catch (_) {}
+      try { speechRec?.stop(); } catch (_) {}
     }
   });
   el.apiKeyInput?.addEventListener("input", updateEngineStatus);
@@ -986,10 +981,7 @@ function bindEvents() {
   el.form?.addEventListener("submit", (e) => {
     e.preventDefault();
     const multi = extractMultipleTransactions(el.transcriptInput?.value || "");
-    if (!el.editId?.value && multi.length > 1) {
-      enqueueEntriesOneByOne(multi);
-      return;
-    }
+    if (!el.editId?.value && multi.length > 1) { enqueueEntriesOneByOne(multi); return; }
     if (!recalculateChangeAndValidate(true)) return;
     const product = el.fieldProduct?.value.trim() || "General Medicine";
     const bill = parseFloat(el.fieldBill.value);
@@ -1000,15 +992,7 @@ function bindEvents() {
       const idx = transactions.findIndex((t) => t.id === editId);
       if (idx !== -1) transactions[idx] = { ...transactions[idx], product, bill, received, change };
     } else {
-      transactions.unshift({
-        id: `tx_${Date.now()}`,
-        date: getTodayISO(),
-        time: formatTime12Hour(),
-        product,
-        bill,
-        received,
-        change
-      });
+      transactions.unshift({ id: `tx_${Date.now()}`, date: getTodayISO(), time: formatTime12Hour(), product, bill, received, change });
     }
     clearEntryForm(false);
     renderLedgerAndDashboard();
@@ -1036,10 +1020,7 @@ function bindEvents() {
 
   el.searchInput?.addEventListener("input", renderLedgerAndDashboard);
   el.dateFilter?.addEventListener("change", renderLedgerAndDashboard);
-  el.todayBtn?.addEventListener("click", () => {
-    if (el.dateFilter) el.dateFilter.value = getTodayISO();
-    renderLedgerAndDashboard();
-  });
+  el.todayBtn?.addEventListener("click", () => { if (el.dateFilter) el.dateFilter.value = getTodayISO(); renderLedgerAndDashboard(); });
   el.exportExcelBtn?.addEventListener("click", exportToExcel);
   el.themeToggle?.addEventListener("click", () => {
     const dark = document.body.classList.toggle("dark-mode");
