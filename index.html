@@ -3,202 +3,156 @@
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no" />
-  <meta name="theme-color" content="#0284c7" />
-  <title>MedVoice POS — Free Whisper &amp; ElevenLabs Cash Register</title>
+  <title>Medical Shop Voice Cash Register</title>
   <link rel="stylesheet" href="style.css" />
-  <script src="https://cdn.sheetjs.com/xlsx-0.20.2/package/dist/xlsx.full.min.js"></script>
+  <!-- SheetJS for Excel Export -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 </head>
 <body>
   <div class="app-container">
-    <header class="top-bar">
-      <div class="brand">
-        <div class="logo-icon">✚</div>
-        <div>
-          <h1>MedVoice Cash Register</h1>
-          <span class="subtitle">Free Whisper Local AI + Optional ElevenLabs</span>
-        </div>
+    <!-- Top Header -->
+    <header class="app-header">
+      <div class="header-title">
+        <h1>Medical Cash Register</h1>
+        <span id="syncStatus" class="sync-badge offline">Local</span>
       </div>
-
-      <div class="datetime-box">
-        <div id="current-date" class="date-display">-- --- ----</div>
-        <div id="current-time" class="time-display">--:--:-- --</div>
-      </div>
-
       <div class="header-actions">
-        <button id="theme-toggle" class="btn btn-icon" type="button" title="Toggle Dark Mode" aria-label="Dark Mode">
-          🌙
-        </button>
+        <button id="themeToggleBtn" class="icon-btn" title="Toggle Dark Mode" aria-label="Toggle Dark Mode">🌙</button>
       </div>
     </header>
 
-    <section class="panel api-panel" aria-label="Speech Engine Configuration">
-      <div class="api-bar">
-        <div class="form-group">
-          <label for="stt-engine">STT Engine</label>
-          <select id="stt-engine" class="select-input">
-            <option value="whisper" selected>Free Whisper (Browser AI — No Key)</option>
-            <option value="elevenlabs">ElevenLabs STT (Use UI API Key)</option>
-          </select>
-        </div>
-        <div class="form-group api-key-group">
-          <label for="elevenlabs-api-key">ElevenLabs API Key (only for ElevenLabs mode)</label>
-          <input
-            type="password"
-            id="elevenlabs-api-key"
-            placeholder="Optional — paste xi-api-key here..."
-            autocomplete="off"
-          />
-        </div>
-        <button id="toggle-key-visibility" class="btn btn-outline" type="button">Show</button>
-        <span id="api-key-status" class="status-pill ready">Whisper Ready</span>
+    <!-- Voice & Language Controls -->
+    <section class="card voice-controls">
+      <div class="voice-row">
+        <select id="langSelect" aria-label="Voice Language">
+          <option value="mr-IN">Marathi (mr-IN)</option>
+          <option value="hi-IN">Hindi (hi-IN)</option>
+          <option value="en-IN" selected>English (en-IN)</option>
+        </select>
+        <button id="recordBtn" type="button" class="btn-record">
+          <span class="mic-dot"></span>
+          <span id="recordBtnText">Start Voice</span>
+        </button>
       </div>
+      <div class="meter-wrapper">
+        <div id="micMeter" class="mic-meter-fill"></div>
+      </div>
+      <div id="voiceStatus" class="voice-status">Ready. Tap "Start Voice" or type below.</div>
     </section>
 
-    <section class="summary-grid" aria-label="Daily Summary">
-      <div class="summary-card">
-        <span class="card-label">Total Transactions</span>
-        <strong id="stat-count" class="card-value">0</strong>
-      </div>
-      <div class="summary-card sales">
-        <span class="card-label">Total Sales</span>
-        <strong id="stat-sales" class="card-value">₹0</strong>
-      </div>
-      <div class="summary-card received">
-        <span class="card-label">Total Cash Received</span>
-        <strong id="stat-received" class="card-value">₹0</strong>
-      </div>
-      <div class="summary-card change">
-        <span class="card-label">Total Change Returned</span>
-        <strong id="stat-change" class="card-value">₹0</strong>
-      </div>
-    </section>
-
-    <main class="workspace-grid">
-      <section class="panel voice-panel">
-        <div class="panel-header">
-          <h2>Voice Command</h2>
-          <div class="lang-selector-wrap">
-            <label for="voice-lang">Mode:</label>
-            <select id="voice-lang" class="select-input">
-              <option value="auto" selected>Mixed (Marathi + English)</option>
-              <option value="mr">मराठी (Marathi)</option>
-              <option value="hi">हिन्दी (Hindi)</option>
-              <option value="en">English / Hinglish</option>
-            </select>
-          </div>
-        </div>
-
-        <div class="mic-area">
-          <button id="mic-btn" class="mic-button" type="button">
-            <span class="mic-icon">🎤</span>
-            <span id="mic-label">Start Recording</span>
-          </button>
-          <p id="mic-hint" class="mic-hint">
-            Stays ON during silence until you tap <strong>Stop Recording</strong>. Mixed mode keeps English drug names &amp; converts Marathi/English amounts.
-          </p>
-        </div>
-
-        <div class="transcript-box">
-          <div class="transcript-header">
-            <span>Recognized Speech Transcript</span>
-            <button id="reparse-btn" class="btn-link" type="button">Add Entries One-by-One</button>
-          </div>
+    <!-- Entry Box (Transaction Entry heading removed, Add Entry button below textarea) -->
+    <section class="card entry-card">
+      <div class="entry-box">
+        <div class="input-wrapper">
           <textarea
-            id="transcript-input"
-            rows="3"
-            enterkeyhint="done"
-            placeholder="Transcribed speech appears here (or type/paste text and click Add Entries One-by-One)..."
+            id="entryInput"
+            rows="2"
+            placeholder="Speak or type entry (e.g. Paracetamol 100 received 500 or क्रोसिन वन हंड्रेड)..."
           ></textarea>
         </div>
 
-        <div id="alert-banner" class="alert hidden" role="alert"></div>
-      </section>
-
-      <section class="panel entry-panel">
-        <div class="panel-header">
-          <h2 id="entry-card-title">Transaction Entry</h2>
-          <span class="status-pill active-pill" id="entry-mode-badge">One-by-One Queue Ready</span>
-        </div>
-
-        <form id="transaction-form" class="entry-form" novalidate>
-          <input type="hidden" id="edit-id" value="" />
-
-          <div class="form-group">
-            <label for="field-product">Product Name</label>
-            <input type="text" id="field-product" placeholder="e.g., Paracetamol 500" autocomplete="off" required />
-          </div>
-
-          <div class="form-row">
-            <div class="form-group">
-              <label for="field-bill">Bill Amount (₹)</label>
-              <input type="number" id="field-bill" inputmode="decimal" min="0" step="0.01" placeholder="0" required />
-            </div>
-            <div class="form-group">
-              <label for="field-received">Received Amount (₹)</label>
-              <input type="number" id="field-received" inputmode="decimal" min="0" step="0.01" placeholder="0" required />
-            </div>
-            <div class="form-group">
-              <label for="field-change">Change (₹)</label>
-              <input type="number" id="field-change" readonly placeholder="0" />
-            </div>
-          </div>
-
-          <div class="form-actions">
-            <button type="submit" id="save-btn" class="btn btn-primary">💾 Save Transaction</button>
-            <button type="button" id="clear-form-btn" class="btn btn-secondary">✖ Clear</button>
-          </div>
-        </form>
-      </section>
-    </main>
-
-    <section class="panel ledger-panel">
-      <div class="ledger-toolbar">
-        <div class="toolbar-left">
-          <h2>Transactional History</h2>
-          <span id="running-total-pill" class="running-pill">Running Total: ₹0</span>
-        </div>
-        <div class="toolbar-controls">
-          <input type="search" id="search-input" class="control-input" placeholder="🔍 Search product..." aria-label="Search product" />
-          <input type="date" id="date-filter" class="control-input" aria-label="Filter by date" />
-          <button id="today-btn" class="btn btn-outline" type="button">Today</button>
-          <button id="export-excel-btn" class="btn btn-success" type="button">📥 Export Today's Data</button>
-          <button id="clear-all-btn" class="btn btn-danger" type="button">🗑️ Clear All</button>
-        </div>
+        <button id="addEntryBtn" type="button" class="btn-add-entry">
+          + Add Entry
+        </button>
       </div>
+    </section>
 
-      <div class="table-wrapper">
-        <table class="tx-table">
+    <!-- Daily Summary -->
+    <section class="summary-grid">
+      <div class="summary-card">
+        <span class="summary-label">Total Bill</span>
+        <span id="totalBill" class="summary-value">₹0</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Received</span>
+        <span id="totalReceived" class="summary-value">₹0</span>
+      </div>
+      <div class="summary-card">
+        <span class="summary-label">Change Given</span>
+        <span id="totalChange" class="summary-value">₹0</span>
+      </div>
+    </section>
+
+    <!-- Filter, Search & Actions -->
+    <section class="card toolbar-card">
+      <div class="filter-row">
+        <input type="date" id="dateFilter" aria-label="Filter by Date" />
+        <input type="text" id="searchInput" placeholder="Search medicine or amount..." aria-label="Search entries" />
+      </div>
+      <div class="action-buttons-row">
+        <button id="loadSheetBtn" type="button" class="btn-secondary">Sync / Load Sheet</button>
+        <button id="exportExcelBtn" type="button" class="btn-success">Export Excel</button>
+        <button id="backupJsonBtn" type="button" class="btn-secondary">Backup JSON</button>
+        <label class="btn-secondary file-label">
+          Restore JSON
+          <input type="file" id="restoreJsonInput" accept=".json" hidden />
+        </label>
+        <button id="clearAllBtn" type="button" class="btn-danger">Clear All</button>
+      </div>
+    </section>
+
+    <!-- Transactions Table -->
+    <section class="card table-card">
+      <div class="table-responsive">
+        <table id="transactionsTable">
           <thead>
             <tr>
-              <th>Date</th>
               <th>Time</th>
               <th>Product</th>
-              <th class="num">Bill Amount</th>
-              <th class="num">Received Amount</th>
-              <th class="num">Change</th>
-              <th class="actions-col">Actions</th>
+              <th>Bill (₹)</th>
+              <th>Rec. (₹)</th>
+              <th>Change (₹)</th>
+              <th>Actions</th>
             </tr>
           </thead>
-          <tbody id="tx-tbody"></tbody>
+          <tbody id="transactionsBody">
+            <!-- Entries rendered here -->
+          </tbody>
         </table>
-        <div id="empty-state" class="empty-state">
-          No transactions in history yet. Tap Start Recording in Mixed mode.
-        </div>
       </div>
+      <div id="emptyState" class="empty-state">No entries found for this date.</div>
     </section>
   </div>
 
-  <div id="confirm-modal" class="modal-backdrop hidden" role="dialog" aria-modal="true">
-    <div class="modal-card">
-      <h3>⚠️ Clear All Transactional History?</h3>
-      <p>This will remove all transactions currently listed in Transactional History. Export your Excel sheet first if you need a copy.</p>
+  <!-- Edit Entry Modal -->
+  <div id="editModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <h3>Edit Entry</h3>
+      <input type="hidden" id="editId" />
+      <label>Product
+        <input type="text" id="editProduct" />
+      </label>
+      <label>Bill Amount (₹)
+        <input type="number" id="editBill" min="1" step="any" />
+      </label>
+      <label>Received Amount (₹)
+        <input type="number" id="editReceived" min="0" step="any" />
+      </label>
       <div class="modal-actions">
-        <button id="cancel-clear-btn" class="btn btn-secondary" type="button">Cancel</button>
-        <button id="confirm-clear-btn" class="btn btn-danger" type="button">Yes, Delete All</button>
+        <button id="cancelEditBtn" type="button" class="btn-secondary">Cancel</button>
+        <button id="saveEditBtn" type="button" class="btn-add-entry">Save Changes</button>
       </div>
     </div>
   </div>
-  <script src="config.js"></script>
-  <script type="module" src="script.js"></script>
+
+  <!-- Clear All Confirmation Modal -->
+  <div id="clearModal" class="modal hidden" role="dialog" aria-modal="true">
+    <div class="modal-content">
+      <h3>Clear All Entries?</h3>
+      <p>This will remove all locally stored entries for the selected view. Make sure you have exported Excel or backed up JSON first.</p>
+      <div class="modal-actions">
+        <button id="cancelClearBtn" type="button" class="btn-secondary">Cancel</button>
+        <button id="confirmClearBtn" type="button" class="btn-danger">Yes, Clear All</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- GitHub Actions secret injection placeholder (optional) -->
+  <script>
+    window.APP_CONFIG = {
+      APPS_SCRIPT_URL: "" // Injected by GitHub Actions or paste your deployed Web App URL here
+    };
+  </script>
+  <script src="script.js"></script>
 </body>
 </html>
