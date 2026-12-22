@@ -1,14 +1,13 @@
 /**
- * MedVoice POS — v1.8 (Async Google Sheet Sync + IndexedDB + v1.3 Voice Engine)
+ * MedVoice POS — v1.10 (GitHub Actions Config Injection + Async Sheet Sync + IndexedDB)
  * Sheet Columns: ID | Date | Time | Product | Bill Amount | Received Amount | Change
  * - Zero localStorage
  * - Only mandatory rule: Bill Amount > 0 (Product, Received Amount, Change optional)
+ * - Reads window.__MEDVOICE_CONFIG__.appsScriptUrl (injected at deploy time; optional ?api= override)
  * - Async IndexedDB mirror + async queued Google Apps Script sync + JSON backup/restore
- * - Preserves v1.3 low-latency Web Speech API capture & queue flow
  */
 
-const SCRIPT_VERSION = "v1.8";
-const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyBftNdVltft1v-1eZj0gLuGJF8eDsZml_EKhrLX1kAEE2vgw11rI7AbenqEneI5E-zLQ/exec";
+const SCRIPT_VERSION = "v1.10";
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
 const SHERPA_WASM_BASE_URL = "";
@@ -23,10 +22,16 @@ const NON_SPEECH_TAG_RE =
 function getInitialScriptUrl() {
   try {
     const params = new URLSearchParams(window.location.search);
-    return (params.get("api") || DEFAULT_APPS_SCRIPT_URL).trim();
-  } catch (_) {
-    return DEFAULT_APPS_SCRIPT_URL;
-  }
+    const paramUrl = (params.get("api") || "").trim();
+    if (paramUrl) return paramUrl;
+  } catch (_) {}
+  const injectedUrl =
+    typeof window !== "undefined" &&
+    window.__MEDVOICE_CONFIG__ &&
+    typeof window.__MEDVOICE_CONFIG__.appsScriptUrl === "string"
+      ? window.__MEDVOICE_CONFIG__.appsScriptUrl.trim()
+      : "";
+  return injectedUrl;
 }
 
 let appsScriptUrl = getInitialScriptUrl();
@@ -266,7 +271,6 @@ async function drainSheetSyncQueueAsync() {
       updateSheetStatus(true, sheetSyncQueue.length ? "Syncing..." : "Sheet Synced");
     } catch (err) {
       updateSheetStatus(false, "Sync Retry Queued");
-      // Re-queue transient failures once at the front with a short async backoff
       if (!payload._retried) {
         sheetSyncQueue.unshift({ ...payload, _retried: true });
         await new Promise((r) => setTimeout(r, 1500));
@@ -307,7 +311,6 @@ async function fetchFromGoogleSheetAsync() {
           change
         };
       });
-      // Merge with any local unsynced rows created before GET finished
       const byId = new Map(remoteRows.map((r) => [r.id, r]));
       transactions.forEach((localRow) => {
         if (!byId.has(localRow.id)) byId.set(localRow.id, localRow);
@@ -356,11 +359,11 @@ function injectGoogleSheetBar() {
   bar.innerHTML = `
     <div class="api-bar">
       <div class="form-group api-key-group">
-        <label for="google-sheet-url-input">Google Sheet Web App URL (Async Auto-Sync)</label>
+        <label for="google-sheet-url-input">Google Sheet Web App URL (Injected via Actions Secret)</label>
         <input
           type="url"
           id="google-sheet-url-input"
-          placeholder="https://script.google.com/macros/s/.../exec"
+          placeholder="Configured via GitHub Actions APPS_SCRIPT_URL secret"
           autocomplete="off"
         />
       </div>
@@ -372,24 +375,27 @@ function injectGoogleSheetBar() {
 
   sheetUrlInput = bar.querySelector("#google-sheet-url-input");
   sheetStatusPill = bar.querySelector("#google-sheet-status");
-  if (sheetUrlInput) sheetUrlInput.value = appsScriptUrl;
+  if (sheetUrlInput) {
+    sheetUrlInput.value = appsScriptUrl ? "(Loaded from Actions config)" : "";
+    sheetUrlInput.addEventListener("focus", () => {
+      if (sheetUrlInput.value === "(Loaded from Actions config)") {
+        sheetUrlInput.value = appsScriptUrl;
+      }
+    });
+  }
 
   bar.querySelector("#connect-google-sheet-btn")?.addEventListener("click", () => {
-    const url = (sheetUrlInput?.value || "").trim();
+    const raw = (sheetUrlInput?.value || "").trim();
+    const url = raw === "(Loaded from Actions config)" ? appsScriptUrl : raw;
     if (!url.startsWith("https://script.google.com/")) {
-      showAlert("error", "Enter a valid Google Apps Script Web App URL (https://script.google.com/...).");
+      showAlert("error", "Enter a valid Google Apps Script Web App URL or set APPS_SCRIPT_URL in GitHub Secrets.");
       return;
     }
     appsScriptUrl = url;
-    try {
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set("api", url);
-      window.history.replaceState({}, "", nextUrl.toString());
-    } catch (_) {}
     void fetchFromGoogleSheetAsync();
   });
 
-  updateSheetStatus(Boolean(appsScriptUrl), appsScriptUrl ? "Sheet Ready" : "Not Connected");
+  updateSheetStatus(Boolean(appsScriptUrl), appsScriptUrl ? "Config Ready" : "Not Connected");
 }
 
 function injectBackupControls() {
@@ -465,7 +471,7 @@ function injectBackupControls() {
   toolbar.insertBefore(importInput, el.clearAllBtn);
 }
 
-// --- Voice Engine Options (v1.3 Baseline) ---
+// --- Voice Engine Options ---
 function upgradeEngineOptions() {
   if (!el.sttEngine) return;
   const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
@@ -518,7 +524,7 @@ function injectTestParserButton() {
   testBtn.textContent = "Test Parser";
   testBtn.style.marginRight = "10px";
   testBtn.addEventListener("click", () => {
-    const sample = "Crocin bill eighty received hundred, Dolo bill एकशेवीस दिले दोनशे, Paracetamol 50";
+    const sample = "डोलो वन हंड्रेड, Crocin bill eighty received hundred, Dolo bill एकशेवीस दिले दोनशे";
     if (el.transcriptInput) el.transcriptInput.value = sample;
     const entries = extractMultipleTransactions(sample);
     if (entries.length) enqueueEntriesOneByOne(entries);
@@ -594,40 +600,53 @@ function startClock() {
   setInterval(tick, 1000);
 }
 
-// --- Marathi + Hindi + English Spoken Number Parser ---
+// --- Marathi + Hindi + English (incl. Devanagari Transliteration) Number Parser ---
 const EXACT_NUMBERS = {
   "सव्वाशे": 125, savvashe: 125, "दीडशे": 150, didshe: 150, deedshe: 150,
   "पावणेदोनशे": 175, "सव्वादोनशे": 225, "अडीचशे": 250, adichshe: 250,
   "पावणेतीनशे": 275, "सव्वातीनशे": 325, "साडेतीनशे": 350, "साडेचारशे": 450, "साडेपाचशे": 550,
-  zero: 0, "शून्य": 0, shunya: 0, one: 1, "एक": 1, ek: 1,
-  two: 2, "दोन": 2, "दो": 2, don: 2, do: 2, three: 3, "तीन": 3, teen: 3, tin: 3,
-  four: 4, "चार": 4, char: 4, five: 5, "पाच": 5, "पांच": 5, "पाँच": 5, panch: 5,
-  six: 6, "सहा": 6, "छह": 6, saha: 6, seven: 7, "सात": 7, sat: 7,
-  eight: 8, "आठ": 8, ath: 8, nine: 9, "नऊ": 9, "नौ": 9, nau: 9,
-  ten: 10, "दहा": 10, "दस": 10, eleven: 11, "अकरा": 11, "ग्यारह": 11,
-  twelve: 12, "बारा": 12, "बारह": 12, thirteen: 13, "तेरा": 13, "तेरह": 13,
-  fourteen: 14, "चौदा": 14, "चौदह": 14, fifteen: 15, "पंधरा": 15, "पंद्रह": 15,
-  sixteen: 16, "सोळा": 16, "सोलह": 16, seventeen: 17, "सतरा": 17, "सत्रह": 17,
-  eighteen: 18, "अठरा": 18, "अठारह": 18, nineteen: 19, "एकोणीस": 19, "उन्नीस": 19,
-  twenty: 20, "वीस": 20, "बीस": 20, vis: 20, vees: 20,
+  zero: 0, "शून्य": 0, shunya: 0, "झिरो": 0,
+  one: 1, "एक": 1, ek: 1, "वन": 1,
+  two: 2, "दोन": 2, "दो": 2, don: 2, do: 2, "टू": 2, "टु": 2,
+  three: 3, "तीन": 3, teen: 3, tin: 3, "थ्री": 3,
+  four: 4, "चार": 4, char: 4, "फोर": 4, "फ़ोर": 4,
+  five: 5, "पाच": 5, "पांच": 5, "पाँच": 5, panch: 5, "फाइव": 5, "फ़ाइव": 5,
+  six: 6, "सहा": 6, "छह": 6, saha: 6, "सिक्स": 6,
+  seven: 7, "सात": 7, sat: 7, "सेवन": 7,
+  eight: 8, "आठ": 8, ath: 8, "एट": 8, "ऐट": 8,
+  nine: 9, "नऊ": 9, "नौ": 9, nau: 9, "नाइन": 9,
+  ten: 10, "दहा": 10, "दस": 10, "टेन": 10,
+  eleven: 11, "अकरा": 11, "ग्यारह": 11, "इलेवन": 11,
+  twelve: 12, "बारा": 12, "बारह": 12, "ट्वेल्व": 12,
+  thirteen: 13, "तेरा": 13, "तेरह": 13, "थर्टीन": 13,
+  fourteen: 14, "चौदा": 14, "चौदह": 14, "फोर्टीन": 14,
+  fifteen: 15, "पंधरा": 15, "पंद्रह": 15, "फिफ्टीम": 15, "फिफ्टी": 50, "फिफ्टीन": 15,
+  sixteen: 16, "सोळा": 16, "सोलह": 16, "सिक्स्टीन": 16,
+  seventeen: 17, "सतरा": 17, "सत्रह": 17,
+  eighteen: 18, "अठरा": 18, "अठारह": 18,
+  nineteen: 19, "एकोणीस": 19, "उन्नीस": 19,
+  twenty: 20, "वीस": 20, "बीस": 20, vis: 20, vees: 20, "ट्वेंटी": 20,
   "एकवीस": 21, "बावीस": 22, "तेवीस": 23, "चोवीस": 24,
   "पंचवीस": 25, "पच्चीस": 25, panchavis: 25, pachis: 25,
   "सव्वीस": 26, "सत्तावीस": 27, "अठ्ठावीस": 28, "एकोणतीस": 29,
-  thirty: 30, "तीस": 30, tis: 30, "एकतीस": 31, "बत्तीस": 32, "तेत्तीस": 33, "चौतीस": 34,
+  thirty: 30, "तीस": 30, tis: 30, "थर्टी": 30,
+  "एकतीस": 31, "बत्तीस": 32, "तेत्तीस": 33, "चौतीस": 34,
   "पस्तीस": 35, "पैंतीस": 35, "छत्तीस": 36, "सदतीस": 37, "अडतीस": 38, "एकोणचाळीस": 39,
-  forty: 40, fourty: 40, "चाळीस": 40, "चालीस": 40, chalis: 40,
+  forty: 40, fourty: 40, "चाळीस": 40, "चालीस": 40, chalis: 40, "फोर्टी": 40,
   "एक्केचाळीस": 41, "बेचाळीस": 42, "त्रेचाळीस": 43, "चव्वेचाळीस": 44,
   "पंचेचाळीस": 45, "पैंतालीस": 45, "सत्तेचाळीस": 47, "अठ्ठेचाळीस": 48, "एकोणपन्नास": 49,
-  fifty: 50, "पन्नास": 50, "पचास": 50, pannas: 50, panchas: 50,
+  fifty: 50, "पन्नास": 50, "पचास": 50, pannas: 50, panchas: 50, "फिफ्टी": 50,
   "एक्कावन्न": 51, "बावन्न": 52, "त्रेपन्न": 53, "चोपन्न": 54, "पंचावन्न": 55,
   "छप्पन्न": 56, "सत्तावन्न": 57, "अठ्ठावन्न": 58, "एकोणसाठ": 59,
-  sixty: 60, "साठ": 60, sath: 60, "एकसष्ट": 61, "बासष्ट": 62, "त्रेसष्ट": 63, "चौसष्ट": 64,
+  sixty: 60, "साठ": 60, sath: 60, "सिक्स्टी": 60,
+  "एकसष्ट": 61, "बासष्ट": 62, "त्रेसष्ट": 63, "चौसष्ट": 64,
   "पासष्ट": 65, "सहासष्ट": 66, "सदुसष्ट": 67, "अडुसष्ट": 68, "एकोणसत्तर": 69,
-  seventy: 70, "सत्तर": 70, sattar: 70, "एक्काहत्तर": 71, "बहात्तर": 72, "त्र्याहत्तर": 73,
+  seventy: 70, "सत्तर": 70, sattar: 70, "सेवेंटी": 70,
+  "एक्काहत्तर": 71, "बहात्तर": 72, "त्र्याहत्तर": 73,
   "पंच्याहत्तर": 75, "शहात्तर": 76, "सत्त्याहत्तर": 77, "अठ्ठ्याहत्तर": 78, "एकोणऐंशी": 79,
-  eighty: 80, "ऐंशी": 80, "अस्सी": 80, ainshi: 80, assi: 80,
+  eighty: 80, "ऐंशी": 80, "अस्सी": 80, ainshi: 80, assi: 80, "एटी": 80,
   "एक्याऐंशी": 81, "ब्याऐंशी": 82, "त्र्याऐंशी": 83, "पंच्याऐंशी": 85, "एकोणनव्वद": 89,
-  ninety: 90, "नव्वद": 90, "नब्बे": 90, navvad: 90, nabbe: 90,
+  ninety: 90, "नव्वद": 90, "नब्बे": 90, navvad: 90, nabbe: 90, "नाइंटी": 90,
   "एक्याण्णव": 91, "ब्याण्णव": 92, "त्र्याण्णव": 93, "पंच्याण्णव": 95, "नव्याण्णव": 99
 };
 
@@ -636,8 +655,11 @@ const FIXED_HUNDREDS = {
   "चारशे": 400, charshe: 400, "पाचशे": 500, "पाचसे": 500, "पाँचशे": 500, panchashe: 500,
   "सहाशे": 600, sahashe: 600, "सातशे": 700, satshe: 700, "आठशे": 800, athshes: 800, "नऊशे": 900, naushe: 900
 };
-const HUNDRED_TOKENS = new Set(["hundred", "शंभर", "सौ", "शे", "sau", "she"]);
-const THOUSAND_TOKENS = new Set(["thousand", "हजार", "हज़ार", "hajar"]);
+const HUNDRED_TOKENS = new Set([
+  "hundred", "hundreds", "हंड्रेड", "हन्ड्रेड", "हंड्रेड्स",
+  "शंभर", "सौ", "शे", "sau", "she"
+]);
+const THOUSAND_TOKENS = new Set(["thousand", "हजार", "हज़ार", "hajar", "थाउजेंड", "थाउज़ेंड"]);
 
 function normalizeDevanagariDigits(str) {
   const dev = "०१२३४५६७८९";
@@ -686,6 +708,16 @@ function normalizeSpokenNumbers(raw) {
         total += (current || 1) * 1000;
         current = 0;
         lastUnit = false;
+      } else if (/^\d+(?:\.\d+)?$/.test(w)) {
+        const numVal = parseFloat(w);
+        if (tokens[i + consumed + 1] && HUNDRED_TOKENS.has(tokens[i + consumed + 1])) {
+          current += numVal * 100;
+          consumed++;
+          lastUnit = false;
+        } else {
+          current += numVal;
+          lastUnit = numVal >= 1 && numVal <= 9;
+        }
       } else {
         const val = EXACT_NUMBERS[w];
         current = val >= 20 && val < 100 && lastUnit && current >= 1 && current <= 9
@@ -805,7 +837,7 @@ function acceptFinalTranscript(rawText) {
   else showAlert("warning", `Heard: "${clean}" — no Bill Amount > 0 detected.`);
 }
 
-// --- Fast Web Speech API (v1.3) ---
+// --- Fast Web Speech API ---
 function startWebSpeechLoop() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
