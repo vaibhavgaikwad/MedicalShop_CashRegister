@@ -1,11 +1,13 @@
 /**
- * MedVoice POS — Google Sheet Auto-Sync + IndexedDB Mirror
+ * MedVoice POS — v1.8 (Async Google Sheet Sync + IndexedDB + v1.3 Voice Engine)
  * Sheet Columns: ID | Date | Time | Product | Bill Amount | Received Amount | Change
  * - Zero localStorage
- * - Only mandatory rule: Bill Amount > 0 (Product, Received Amount, Change are optional)
- * - Auto-syncs add/update/delete/clearAll to Google Apps Script Web App URL
+ * - Only mandatory rule: Bill Amount > 0 (Product, Received Amount, Change optional)
+ * - Async IndexedDB mirror + async queued Google Apps Script sync + JSON backup/restore
+ * - Preserves v1.3 low-latency Web Speech API capture & queue flow
  */
 
+const SCRIPT_VERSION = "v1.8";
 const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyBftNdVltft1v-1eZj0gLuGJF8eDsZml_EKhrLX1kAEE2vgw11rI7AbenqEneI5E-zLQ/exec";
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
@@ -18,6 +20,15 @@ const STORE_NAME = "transactions";
 const NON_SPEECH_TAG_RE =
   /^\s*[\[(](?:speaking in foreign language|music|applause|laughter|silence|inaudible|noise|foreign)[\])]\s*$/i;
 
+function getInitialScriptUrl() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return (params.get("api") || DEFAULT_APPS_SCRIPT_URL).trim();
+  } catch (_) {
+    return DEFAULT_APPS_SCRIPT_URL;
+  }
+}
+
 let appsScriptUrl = getInitialScriptUrl();
 let dbPromise = null;
 let transactions = [];
@@ -25,6 +36,10 @@ let entryQueue = [];
 let queueTotalCount = 0;
 let isProcessingQueue = false;
 let queueTimer = null;
+
+// Async Google Sheet sync queue
+let sheetSyncQueue = [];
+let isSyncingSheet = false;
 
 let recState = "idle";
 let speechRec = null;
@@ -43,15 +58,6 @@ let lastVoiceDetectedAt = 0;
 let segmentHadVoice = false;
 let isTranscribing = false;
 let sherpaReady = false;
-
-function getInitialScriptUrl() {
-  try {
-    const params = new URLSearchParams(window.location.search);
-    return params.get("api") || DEFAULT_APPS_SCRIPT_URL;
-  } catch (_) {
-    return DEFAULT_APPS_SCRIPT_URL;
-  }
-}
 
 const el = {
   currentDate: document.getElementById("current-date"),
@@ -97,9 +103,8 @@ const el = {
 
 let sheetUrlInput = null;
 let sheetStatusPill = null;
-let micPermModal = null;
 
-// --- Field Helpers & Single Mandatory Rule (Bill Amount > 0) ---
+// --- Optional Field Helpers & Sole Mandatory Rule (Bill Amount > 0) ---
 function toOptionalNumber(val) {
   if (val === null || val === undefined) return "";
   const trimmed = String(val).trim();
@@ -128,129 +133,13 @@ function applyMandatoryBillRule() {
   }
 }
 
-// --- Google Sheet UI Bar & Sync ---
-function injectGoogleSheetBar() {
-  if (document.getElementById("google-sheet-bar")) return;
-  const anchor = document.querySelector(".api-panel") || document.querySelector(".top-bar");
-  if (!anchor || !anchor.parentElement) return;
-
-  const bar = document.createElement("section");
-  bar.id = "google-sheet-bar";
-  bar.className = "panel api-panel";
-  bar.setAttribute("aria-label", "Google Sheet Auto-Sync");
-  bar.innerHTML = `
-    <div class="api-bar">
-      <div class="form-group api-key-group">
-        <label for="google-sheet-url-input">Google Sheet Web App URL (Auto-Sync)</label>
-        <input
-          type="url"
-          id="google-sheet-url-input"
-          placeholder="https://script.google.com/macros/s/.../exec"
-          autocomplete="off"
-        />
-      </div>
-      <button id="connect-google-sheet-btn" class="btn btn-primary" type="button">Connect &amp; Sync</button>
-      <span id="google-sheet-status" class="status-pill">Not Connected</span>
-    </div>
-  `;
-  anchor.parentElement.insertBefore(bar, anchor.nextSibling);
-
-  sheetUrlInput = bar.querySelector("#google-sheet-url-input");
-  sheetStatusPill = bar.querySelector("#google-sheet-status");
-  if (sheetUrlInput) sheetUrlInput.value = appsScriptUrl;
-
-  bar.querySelector("#connect-google-sheet-btn")?.addEventListener("click", async () => {
-    const url = (sheetUrlInput?.value || "").trim();
-    if (!url.startsWith("https://script.google.com/")) {
-      showAlert("error", "Enter a valid Google Apps Script Web App URL (https://script.google.com/...).");
-      return;
-    }
-    appsScriptUrl = url;
-    try {
-      const nextUrl = new URL(window.location.href);
-      nextUrl.searchParams.set("api", url);
-      window.history.replaceState({}, "", nextUrl.toString());
-    } catch (_) {}
-    await fetchFromGoogleSheet();
-  });
-
-  updateSheetStatus(Boolean(appsScriptUrl), appsScriptUrl ? "Sheet Ready" : "Not Connected");
-}
-
-function updateSheetStatus(ok, text) {
-  if (!sheetStatusPill) return;
-  sheetStatusPill.textContent = text;
-  sheetStatusPill.classList.toggle("ready", Boolean(ok));
-}
-
-async function fetchFromGoogleSheet() {
-  if (!appsScriptUrl) {
-    updateSheetStatus(false, "Not Connected");
-    return false;
-  }
-  updateSheetStatus(true, "Syncing...");
-  try {
-    const res = await fetch(appsScriptUrl, { method: "GET" });
-    const data = await res.json();
-    if (data.status === "ok" && Array.isArray(data.transactions)) {
-      transactions = data.transactions.map((row) => {
-        const bill = toOptionalNumber(row.bill);
-        const received = toOptionalNumber(row.received);
-        const change =
-          row.change === "" || row.change === undefined
-            ? computeOptionalChange(bill, received)
-            : toOptionalNumber(row.change);
-        return {
-          id: String(row.id || `tx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`),
-          date: String(row.date || ""),
-          time: String(row.time || ""),
-          product: String(row.product || ""),
-          bill,
-          received,
-          change
-        };
-      });
-      await replaceAllInDB(transactions);
-      updateSheetStatus(true, "Sheet Connected");
-      renderLedgerAndDashboard();
-      return true;
-    }
-    throw new Error(data.message || "Unexpected response");
-  } catch (err) {
-    updateSheetStatus(false, "Sync Error");
-    showAlert("warning", `Google Sheet sync failed (${err.message}). Saved locally in IndexedDB.`);
-    return false;
-  }
-}
-
-async function sendSheetMutation(payload) {
-  if (!appsScriptUrl) return false;
-  updateSheetStatus(true, "Saving...");
-  try {
-    const res = await fetch(appsScriptUrl, {
-      method: "POST",
-      headers: { "Content-Type": "text/plain;charset=utf-8" },
-      body: JSON.stringify(payload)
-    });
-    const data = await res.json();
-    if (data.status !== "ok") throw new Error(data.message || "Write failed");
-    updateSheetStatus(true, "Sheet Synced");
-    return true;
-  } catch (err) {
-    updateSheetStatus(false, "Sync Error");
-    showAlert("warning", `Google Sheet write error (${err.message}). Saved locally.`);
-    return false;
-  }
-}
-
-// --- IndexedDB Persistence Layer ---
+// --- Async IndexedDB Persistence ---
 function openHistoryDB() {
   if (dbPromise) return dbPromise;
   if (typeof indexedDB === "undefined") {
     dbPromise = Promise.resolve(null);
     return dbPromise;
   }
-
   dbPromise = new Promise((resolve) => {
     try {
       const req = indexedDB.open(DB_NAME, DB_VERSION);
@@ -306,67 +195,201 @@ async function replaceAllInDB(rows) {
   });
 }
 
-async function saveTxToDB(txObj) {
-  const db = await openHistoryDB();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
+function saveTxToDBAsync(txObj) {
+  openHistoryDB()
+    .then((db) => {
+      if (!db) return;
       const tx = db.transaction(STORE_NAME, "readwrite");
       tx.objectStore(STORE_NAME).put(txObj);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    } catch (_) {
-      resolve(false);
-    }
-  });
+    })
+    .catch(() => {});
 }
 
-async function deleteTxFromDB(id) {
-  const db = await openHistoryDB();
-  if (!db) return;
-  return new Promise((resolve) => {
-    try {
+function deleteTxFromDBAsync(id) {
+  openHistoryDB()
+    .then((db) => {
+      if (!db) return;
       const tx = db.transaction(STORE_NAME, "readwrite");
       tx.objectStore(STORE_NAME).delete(id);
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    } catch (_) {
-      resolve(false);
-    }
-  });
+    })
+    .catch(() => {});
 }
 
-async function clearHistoryDB() {
-  const db = await openHistoryDB();
-  if (!db) return;
-  return new Promise((resolve) => {
+function clearHistoryDBAsync() {
+  return openHistoryDB()
+    .then((db) => {
+      if (!db) return;
+      return new Promise((resolve) => {
+        const tx = db.transaction(STORE_NAME, "readwrite");
+        tx.objectStore(STORE_NAME).clear();
+        tx.oncomplete = () => resolve(true);
+        tx.onerror = () => resolve(false);
+      });
+    })
+    .catch(() => {});
+}
+
+// --- Async Queued Google Sheet Sync ---
+function updateSheetStatus(ready, text) {
+  if (!sheetStatusPill) return;
+  sheetStatusPill.textContent = text;
+  sheetStatusPill.classList.toggle("ready", Boolean(ready));
+}
+
+function enqueueSheetSync(payload) {
+  if (!appsScriptUrl) return;
+  sheetSyncQueue.push(payload);
+  if (!isSyncingSheet) {
+    drainSheetSyncQueueAsync();
+  }
+}
+
+async function drainSheetSyncQueueAsync() {
+  if (isSyncingSheet) return;
+  isSyncingSheet = true;
+
+  while (sheetSyncQueue.length && appsScriptUrl) {
+    const payload = sheetSyncQueue.shift();
+    updateSheetStatus(true, `Syncing (${sheetSyncQueue.length + 1})...`);
     try {
-      const tx = db.transaction(STORE_NAME, "readwrite");
-      tx.objectStore(STORE_NAME).clear();
-      tx.oncomplete = () => resolve(true);
-      tx.onerror = () => resolve(false);
-    } catch (_) {
-      resolve(false);
+      const res = await fetch(appsScriptUrl, {
+        method: "POST",
+        headers: { "Content-Type": "text/plain;charset=utf-8" },
+        body: JSON.stringify(payload)
+      });
+      if (res && res.ok) {
+        const data = await res.json().catch(() => ({ status: "ok" }));
+        if (data && data.status === "error") {
+          throw new Error(data.message || "Sheet error");
+        }
+      }
+      updateSheetStatus(true, sheetSyncQueue.length ? "Syncing..." : "Sheet Synced");
+    } catch (err) {
+      updateSheetStatus(false, "Sync Retry Queued");
+      // Re-queue transient failures once at the front with a short async backoff
+      if (!payload._retried) {
+        sheetSyncQueue.unshift({ ...payload, _retried: true });
+        await new Promise((r) => setTimeout(r, 1500));
+      } else {
+        showAlert("warning", `Sheet sync pending (${err.message}). Saved in IndexedDB.`);
+        break;
+      }
     }
-  });
+  }
+
+  isSyncingSheet = false;
+}
+
+async function fetchFromGoogleSheetAsync() {
+  if (!appsScriptUrl) {
+    updateSheetStatus(false, "Not Connected");
+    return false;
+  }
+  updateSheetStatus(true, "Loading Sheet...");
+  try {
+    const res = await fetch(appsScriptUrl, { method: "GET" });
+    const data = await res.json();
+    if (data.status === "ok" && Array.isArray(data.transactions)) {
+      const remoteRows = data.transactions.map((row) => {
+        const bill = toOptionalNumber(row.bill);
+        const received = toOptionalNumber(row.received);
+        const change =
+          row.change === "" || row.change === undefined
+            ? computeOptionalChange(bill, received)
+            : toOptionalNumber(row.change);
+        return {
+          id: String(row.id || `tx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`),
+          date: String(row.date || ""),
+          time: String(row.time || ""),
+          product: String(row.product || ""),
+          bill,
+          received,
+          change
+        };
+      });
+      // Merge with any local unsynced rows created before GET finished
+      const byId = new Map(remoteRows.map((r) => [r.id, r]));
+      transactions.forEach((localRow) => {
+        if (!byId.has(localRow.id)) byId.set(localRow.id, localRow);
+      });
+      transactions = [...byId.values()].sort((a, b) => String(b.id).localeCompare(String(a.id)));
+      await replaceAllInDB(transactions);
+      updateSheetStatus(true, "Sheet Connected");
+      renderLedgerAndDashboard();
+      return true;
+    }
+    throw new Error(data.message || "Unexpected response");
+  } catch (err) {
+    updateSheetStatus(false, "Sync Error");
+    showAlert("warning", `Sheet fetch failed (${err.message}). Using IndexedDB.`);
+    return false;
+  }
 }
 
 function addTransactionRecord(txObj) {
   transactions = [txObj, ...transactions.filter((t) => t.id !== txObj.id)];
-  saveTxToDB(txObj);
-  sendSheetMutation({ action: "add", transaction: txObj });
+  saveTxToDBAsync(txObj);
+  enqueueSheetSync({ action: "add", transaction: txObj });
 }
 
 function updateTransactionRecord(txObj) {
   transactions = transactions.map((t) => (t.id === txObj.id ? txObj : t));
-  saveTxToDB(txObj);
-  sendSheetMutation({ action: "update", transaction: txObj });
+  saveTxToDBAsync(txObj);
+  enqueueSheetSync({ action: "update", transaction: txObj });
 }
 
 function removeTransactionRecord(id) {
   transactions = transactions.filter((t) => t.id !== id);
-  deleteTxFromDB(id);
-  sendSheetMutation({ action: "delete", id });
+  deleteTxFromDBAsync(id);
+  enqueueSheetSync({ action: "delete", id });
+}
+
+function injectGoogleSheetBar() {
+  if (document.getElementById("google-sheet-bar")) return;
+  const anchor = document.querySelector(".api-panel") || document.querySelector(".top-bar");
+  if (!anchor || !anchor.parentElement) return;
+
+  const bar = document.createElement("section");
+  bar.id = "google-sheet-bar";
+  bar.className = "panel api-panel";
+  bar.setAttribute("aria-label", "Google Sheet Auto-Sync");
+  bar.innerHTML = `
+    <div class="api-bar">
+      <div class="form-group api-key-group">
+        <label for="google-sheet-url-input">Google Sheet Web App URL (Async Auto-Sync)</label>
+        <input
+          type="url"
+          id="google-sheet-url-input"
+          placeholder="https://script.google.com/macros/s/.../exec"
+          autocomplete="off"
+        />
+      </div>
+      <button id="connect-google-sheet-btn" class="btn btn-primary" type="button">Connect &amp; Sync</button>
+      <span id="google-sheet-status" class="status-pill">Not Connected</span>
+    </div>
+  `;
+  anchor.parentElement.insertBefore(bar, anchor.nextSibling);
+
+  sheetUrlInput = bar.querySelector("#google-sheet-url-input");
+  sheetStatusPill = bar.querySelector("#google-sheet-status");
+  if (sheetUrlInput) sheetUrlInput.value = appsScriptUrl;
+
+  bar.querySelector("#connect-google-sheet-btn")?.addEventListener("click", () => {
+    const url = (sheetUrlInput?.value || "").trim();
+    if (!url.startsWith("https://script.google.com/")) {
+      showAlert("error", "Enter a valid Google Apps Script Web App URL (https://script.google.com/...).");
+      return;
+    }
+    appsScriptUrl = url;
+    try {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set("api", url);
+      window.history.replaceState({}, "", nextUrl.toString());
+    } catch (_) {}
+    void fetchFromGoogleSheetAsync();
+  });
+
+  updateSheetStatus(Boolean(appsScriptUrl), appsScriptUrl ? "Sheet Ready" : "Not Connected");
 }
 
 function injectBackupControls() {
@@ -442,105 +465,10 @@ function injectBackupControls() {
   toolbar.insertBefore(importInput, el.clearAllBtn);
 }
 
-// --- Device & Permission Helpers ---
-function isIOSDevice() {
-  const ua = navigator.userAgent || "";
-  return (
-    /iPad|iPhone|iPod/.test(ua) ||
-    (navigator.platform === "MacIntel" && navigator.maxTouchPoints > 1)
-  );
-}
-
-function isPermissionDeniedError(errOrCode) {
-  const val =
-    typeof errOrCode === "string" ? errOrCode : errOrCode?.name || errOrCode?.error || "";
-  return (
-    val === "NotAllowedError" ||
-    val === "PermissionDeniedError" ||
-    val === "not-allowed" ||
-    val === "service-not-allowed"
-  );
-}
-
-function createMicPermissionModal() {
-  if (micPermModal) return micPermModal;
-
-  const backdrop = document.createElement("div");
-  backdrop.id = "mic-permission-modal";
-  backdrop.className = "modal-backdrop hidden";
-  backdrop.setAttribute("role", "dialog");
-  backdrop.setAttribute("aria-modal", "true");
-  backdrop.innerHTML = `
-    <div class="modal-card">
-      <h3>Microphone Permission Needed</h3>
-      <p>Allow microphone access in your browser site settings:</p>
-      <ul style="margin: 8px 0 12px 18px; line-height: 1.5;">
-        <li><strong>Chrome / Edge:</strong> Tap the lock or tune icon in the address bar → <strong>Permissions</strong> → <strong>Microphone</strong> → <strong>Allow</strong>.</li>
-        <li><strong>Android / Tablet OS:</strong> Settings → Apps → Browser → Permissions → Microphone → Allow.</li>
-      </ul>
-      <div class="modal-actions" style="flex-wrap: wrap; gap: 8px;">
-        <button type="button" id="retry-mic-perm-btn" class="btn btn-primary">Retry Recording</button>
-        <button type="button" id="copy-mic-url-btn" class="btn btn-outline">Copy Chrome Mic URL</button>
-        <button type="button" id="close-mic-perm-btn" class="btn btn-secondary">Close</button>
-      </div>
-    </div>
-  `;
-  document.body.appendChild(backdrop);
-
-  backdrop.querySelector("#close-mic-perm-btn")?.addEventListener("click", () => {
-    backdrop.classList.add("hidden");
-  });
-
-  backdrop.querySelector("#copy-mic-url-btn")?.addEventListener("click", async () => {
-    const url = "chrome://settings/content/microphone";
-    try {
-      await navigator.clipboard?.writeText(url);
-      showAlert("success", `Copied ${url} — paste it into a new browser tab.`);
-    } catch (_) {
-      showAlert("warning", `Open a new tab and go to ${url}`);
-    }
-  });
-
-  backdrop.querySelector("#retry-mic-perm-btn")?.addEventListener("click", async () => {
-    backdrop.classList.add("hidden");
-    await startRecording();
-  });
-
-  micPermModal = backdrop;
-  return backdrop;
-}
-
-function maybeOpenMicPermissionModal() {
-  if (isIOSDevice()) return;
-  createMicPermissionModal().classList.remove("hidden");
-}
-
-function showMicBlockedNotice(msg) {
-  if (isIOSDevice()) {
-    showAlert(
-      "warning",
-      `${msg} Tap the transcript box and use your iPhone/iPad keyboard mic, then tap Add Entries One-by-One.`
-    );
-    return;
-  }
-  if (!el.alertBanner) return;
-  el.alertBanner.className = "alert error";
-  el.alertBanner.innerHTML = "";
-  const span = document.createElement("span");
-  span.textContent = msg + " ";
-  const btn = document.createElement("button");
-  btn.type = "button";
-  btn.className = "btn-link";
-  btn.textContent = "Open Mic Settings";
-  btn.addEventListener("click", maybeOpenMicPermissionModal);
-  el.alertBanner.appendChild(span);
-  el.alertBanner.appendChild(btn);
-}
-
+// --- Voice Engine Options (v1.3 Baseline) ---
 function upgradeEngineOptions() {
   if (!el.sttEngine) return;
   const hasWebSpeech = Boolean(window.SpeechRecognition || window.webkitSpeechRecognition);
-  const ios = isIOSDevice();
   el.sttEngine.innerHTML = "";
 
   [
@@ -560,7 +488,7 @@ function upgradeEngineOptions() {
     el.sttEngine.appendChild(opt);
   });
 
-  el.sttEngine.value = ios && getApiKey() ? "elevenlabs" : hasWebSpeech ? "webspeech" : "elevenlabs";
+  el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
 }
 
 function upgradeLangOptions() {
@@ -611,7 +539,7 @@ function updateEngineStatus() {
   if (!el.apiKeyStatus) return;
   const eng = getEngine();
   if (eng === "webspeech") {
-    el.apiKeyStatus.textContent = "Browser Speech Ready";
+    el.apiKeyStatus.textContent = `Browser Speech Ready (${SCRIPT_VERSION})`;
     el.apiKeyStatus.classList.add("ready");
     return;
   }
@@ -647,12 +575,18 @@ function startClock() {
     const now = new Date();
     if (el.currentDate) {
       el.currentDate.textContent = now.toLocaleDateString("en-IN", {
-        weekday: "short", day: "2-digit", month: "short", year: "numeric"
+        weekday: "short",
+        day: "2-digit",
+        month: "short",
+        year: "numeric"
       });
     }
     if (el.currentTime) {
       el.currentTime.textContent = now.toLocaleTimeString("en-US", {
-        hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: true
+        hour: "2-digit",
+        minute: "2-digit",
+        second: "2-digit",
+        hour12: true
       });
     }
   };
@@ -779,7 +713,10 @@ const RECEIVED_KEYWORDS = [
 
 function formatProductName(raw) {
   const cleaned = String(raw || "")
-    .replace(/^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i, "")
+    .replace(
+      /^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i,
+      ""
+    )
     .replace(/[,:\-]+$/g, "")
     .trim();
   if (!cleaned) return "";
@@ -789,10 +726,21 @@ function formatProductName(raw) {
 function extractMultipleTransactions(rawText) {
   const normalized = normalizeSpokenNumbers(rawText);
   if (!normalized.trim()) return [];
-  const clauses = normalized.split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\bआणि\b|\band then\b|\bthen\b)\s*/i).filter(Boolean);
-  const billRe = new RegExp(`(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे|ला)?\\s*(\\d+(?:\\.\\d+)?)`, "i");
-  const recvRe = new RegExp(`(?:${RECEIVED_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|ने)?\\s*(\\d+(?:\\.\\d+)?)`, "i");
-  const kwRe = new RegExp(`(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS].sort((a, b) => b.length - a.length).join("|")})`, "i");
+  const clauses = normalized
+    .split(/\s*(?:,|;|\bnext\b|\baur\b|\baani\b|\bआणि\b|\band then\b|\bthen\b)\s*/i)
+    .filter(Boolean);
+  const billRe = new RegExp(
+    `(?:${BILL_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|का|के|चे|ला)?\\s*(\\d+(?:\\.\\d+)?)`,
+    "i"
+  );
+  const recvRe = new RegExp(
+    `(?:${RECEIVED_KEYWORDS.join("|")})\\s*(?:is|of|rs|rupees|₹|:|-|ने)?\\s*(\\d+(?:\\.\\d+)?)`,
+    "i"
+  );
+  const kwRe = new RegExp(
+    `(?:${[...BILL_KEYWORDS, ...RECEIVED_KEYWORDS].sort((a, b) => b.length - a.length).join("|")})`,
+    "i"
+  );
   const entries = [];
 
   clauses.forEach((part) => {
@@ -839,7 +787,10 @@ function isHallucinatedTag(text) {
 }
 
 function acceptFinalTranscript(rawText) {
-  const clean = String(rawText || "").replace(/\[[^\]]*\]|\([^)]*\)/g, " ").replace(/\s+/g, " ").trim();
+  const clean = String(rawText || "")
+    .replace(/\[[^\]]*\]|\([^)]*\)/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
   if (!clean || isHallucinatedTag(clean)) return;
 
   const key = clean.toLowerCase();
@@ -851,15 +802,16 @@ function acceptFinalTranscript(rawText) {
   if (el.transcriptInput) el.transcriptInput.value = clean;
   const entries = extractMultipleTransactions(clean);
   if (entries.length) enqueueEntriesOneByOne(entries);
+  else showAlert("warning", `Heard: "${clean}" — no Bill Amount > 0 detected.`);
 }
 
-// --- Fast Web Speech API ---
+// --- Fast Web Speech API (v1.3) ---
 function startWebSpeechLoop() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
     recState = "idle";
     setRecordingUI("idle");
-    showAlert("warning", "Browser Speech API is unavailable here. Use keyboard dictation in the transcript box.");
+    showAlert("error", "Browser Speech API not supported here. Switch to ElevenLabs STT or type text.");
     return;
   }
 
@@ -887,12 +839,9 @@ function startWebSpeechLoop() {
 
   rec.onerror = (e) => {
     if (e.error === "no-speech" || e.error === "aborted" || e.error === "network") return;
-    if (isPermissionDeniedError(e.error)) {
+    if (e.error === "not-allowed" || e.error === "service-not-allowed") {
       forceStopRecording();
-      showMicBlockedNotice("Microphone access was blocked.");
-      maybeOpenMicPermissionModal();
-    } else {
-      showAlert("warning", `Speech recognition issue (${e.error}). Retrying...`);
+      showAlert("error", "Microphone permission denied in browser settings.");
     }
   };
 
@@ -910,12 +859,7 @@ function startWebSpeechLoop() {
   } catch (err) {
     recState = "idle";
     setRecordingUI("idle");
-    if (isPermissionDeniedError(err)) {
-      showMicBlockedNotice("Microphone access was blocked.");
-      maybeOpenMicPermissionModal();
-    } else {
-      showAlert("warning", `Speech start failed: ${err.message}`);
-    }
+    showAlert("error", `Speech start failed: ${err.message}`);
   }
 }
 
@@ -946,7 +890,7 @@ async function transcribeWithElevenLabs(audioBlob) {
 async function ensureSherpaReady() {
   if (sherpaReady) return true;
   if (!SHERPA_WASM_BASE_URL) {
-    showAlert("warning", "Set SHERPA_WASM_BASE_URL to your hosted sherpa-onnx WASM + model folder, or use Browser Speech API.");
+    showAlert("warning", "Set SHERPA_WASM_BASE_URL to use sherpa-onnx, or use Browser Speech API.");
     return false;
   }
   const res = await fetch(`${SHERPA_WASM_BASE_URL.replace(/\/$/, "")}/sherpa-onnx-asr.js`);
@@ -965,7 +909,7 @@ async function handleSegmentedBlob(blob) {
       raw = await transcribeWithElevenLabs(blob);
     } else if (getEngine() === "sherpa-onnx") {
       await ensureSherpaReady();
-      showAlert("warning", "sherpa-onnx runtime check passed; attach your hosted recognizer instance to decode PCM.");
+      showAlert("warning", "sherpa-onnx runtime check passed; attach your hosted recognizer instance.");
       return;
     }
     acceptFinalTranscript(raw);
@@ -1044,7 +988,7 @@ function startMediaSegment() {
   rec.onstop = () => {
     const blob = new Blob(recordedChunks, { type: rec.mimeType || "audio/webm" });
     recordedChunks = [];
-    handleSegmentedBlob(blob);
+    void handleSegmentedBlob(blob);
     if (recState === "recording" && mediaStream) startMediaSegment();
     else finishMediaCleanup();
   };
@@ -1128,7 +1072,7 @@ async function startRecording() {
   }
   if (eng === "sherpa-onnx" && !(await ensureSherpaReady())) return;
   if (!navigator.mediaDevices?.getUserMedia || typeof MediaRecorder === "undefined") {
-    showMicBlockedNotice("Microphone recording is unavailable in this browser.");
+    showAlert("error", "Microphone recording is unavailable in this browser.");
     return;
   }
 
@@ -1138,12 +1082,7 @@ async function startRecording() {
     });
   } catch (err) {
     finishMediaCleanup();
-    if (isPermissionDeniedError(err)) {
-      showMicBlockedNotice(`Microphone access failed (${err?.name || "denied"}).`);
-      maybeOpenMicPermissionModal();
-    } else {
-      showAlert("warning", `Could not open mic (${err?.name || "error"}). Close other mic apps and retry.`);
-    }
+    showAlert("error", `Microphone permission failed: ${err.message || err.name}`);
     return;
   }
 
@@ -1192,7 +1131,7 @@ function processNextQueuedEntry() {
   const bill = toOptionalNumber(item.bill);
   if (!isValidBillAmount(bill)) {
     showAlert("warning", `Skipped entry ${step}: Bill Amount must be > 0.`);
-    queueTimer = setTimeout(processNextQueuedEntry, 250);
+    queueTimer = setTimeout(processNextQueuedEntry, 180);
     return;
   }
 
@@ -1246,7 +1185,9 @@ function hideAlert() {
 
 function clearEntryForm(clearAlert = true) {
   clearTimeout(queueTimer);
-  entryQueue = []; queueTotalCount = 0; isProcessingQueue = false;
+  entryQueue = [];
+  queueTotalCount = 0;
+  isProcessingQueue = false;
   if (el.editId) el.editId.value = "";
   if (el.entryCardTitle) el.entryCardTitle.textContent = "Transaction Entry";
   if (el.fieldProduct) el.fieldProduct.value = "";
@@ -1258,7 +1199,11 @@ function clearEntryForm(clearAlert = true) {
 }
 
 function escapeHTML(str) {
-  return String(str).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+  return String(str)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
 }
 
 function formatINR(n) {
@@ -1340,7 +1285,6 @@ function bindEvents() {
   upgradeLangOptions();
   injectTestParserButton();
   injectBackupControls();
-  if (!isIOSDevice()) createMicPermissionModal();
   updateEngineStatus();
 
   el.sttEngine?.addEventListener("change", () => {
@@ -1363,7 +1307,7 @@ function bindEvents() {
 
   el.micBtn?.addEventListener("click", () => {
     if (recState === "recording") forceStopRecording();
-    else if (recState === "idle") startRecording();
+    else if (recState === "idle") void startRecording();
   });
 
   el.reparseBtn?.addEventListener("click", () => {
@@ -1412,7 +1356,7 @@ function bindEvents() {
     }
     clearEntryForm(false);
     renderLedgerAndDashboard();
-    showAlert("success", "Transaction saved.");
+    showAlert("success", "Transaction saved (syncing asynchronously).");
   });
 
   el.clearFormBtn?.addEventListener("click", () => clearEntryForm(true));
@@ -1448,11 +1392,11 @@ function bindEvents() {
   });
   el.clearAllBtn?.addEventListener("click", () => el.confirmModal?.classList.remove("hidden"));
   el.cancelClearBtn?.addEventListener("click", () => el.confirmModal?.classList.add("hidden"));
-  el.confirmClearBtn?.addEventListener("click", async () => {
+  el.confirmClearBtn?.addEventListener("click", () => {
     el.confirmModal?.classList.add("hidden");
     transactions = [];
-    await clearHistoryDB();
-    sendSheetMutation({ action: "clearAll" });
+    void clearHistoryDBAsync();
+    enqueueSheetSync({ action: "clearAll" });
     renderLedgerAndDashboard();
   });
 }
@@ -1461,16 +1405,18 @@ async function init() {
   startClock();
   if (el.dateFilter) el.dateFilter.value = getTodayISO();
   bindEvents();
+
   const saved = await loadHistoryFromDB();
   if (saved.length) {
     transactions = saved;
     renderLedgerAndDashboard();
-  }
-  if (appsScriptUrl) {
-    await fetchFromGoogleSheet();
   } else {
     renderLedgerAndDashboard();
   }
+
+  if (appsScriptUrl) {
+    void fetchFromGoogleSheetAsync();
+  }
 }
 
-init();
+void init();
