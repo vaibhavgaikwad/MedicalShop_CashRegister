@@ -284,6 +284,29 @@ async function drainSheetSyncQueueAsync() {
   isSyncingSheet = false;
 }
 
+function normalizeSheetDate(val) {
+  if (!val) return "";
+  const s = String(val).trim();
+  // Already YYYY-MM-DD
+  if (/^\d{4}-\d{2}-\d{2}$/.test(s)) return s;
+  // ISO timestamp from Google Sheets (e.g., 2026-12-22T00:00:00.000Z)
+  const isoMatch = s.match(/^(\d{4}-\d{2}-\d{2})T/);
+  if (isoMatch) return isoMatch[1];
+  // DD/MM/YYYY or DD-MM-YYYY
+  const dmy = s.match(/^(\d{1,2})[\/\-](\d{1,2})[\/\-](\d{4})$/);
+  if (dmy) {
+    return `${dmy[3]}-${String(dmy[2]).padStart(2, "0")}-${String(dmy[1]).padStart(2, "0")}`;
+  }
+  const parsed = new Date(s);
+  if (!Number.isNaN(parsed.getTime())) {
+    const y = parsed.getFullYear();
+    const m = String(parsed.getMonth() + 1).padStart(2, "0");
+    const d = String(parsed.getDate()).padStart(2, "0");
+    return `${y}-${m}-${d}`;
+  }
+  return s;
+}
+
 async function fetchFromGoogleSheetAsync() {
   if (!appsScriptUrl) {
     updateSheetStatus(false, "Not Connected");
@@ -303,7 +326,7 @@ async function fetchFromGoogleSheetAsync() {
             : toOptionalNumber(row.change);
         return {
           id: String(row.id || `tx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`),
-          date: String(row.date || ""),
+          date: normalizeSheetDate(row.date),
           time: String(row.time || ""),
           product: String(row.product || ""),
           bill,
@@ -311,13 +334,21 @@ async function fetchFromGoogleSheetAsync() {
           change
         };
       });
+
       const byId = new Map(remoteRows.map((r) => [r.id, r]));
       transactions.forEach((localRow) => {
         if (!byId.has(localRow.id)) byId.set(localRow.id, localRow);
       });
-      transactions = [...byId.values()].sort((a, b) => String(b.id).localeCompare(String(a.id)));
+
+      // Sort by date (newest first), then id (newest first)
+      transactions = [...byId.values()].sort((a, b) => {
+        const dateCmp = String(b.date || "").localeCompare(String(a.date || ""));
+        if (dateCmp !== 0) return dateCmp;
+        return String(b.id || "").localeCompare(String(a.id || ""));
+      });
+
       await replaceAllInDB(transactions);
-      updateSheetStatus(true, "Sheet Connected");
+      updateSheetStatus(true, `Sheet Connected (${transactions.length})`);
       renderLedgerAndDashboard();
       return true;
     }
@@ -328,6 +359,8 @@ async function fetchFromGoogleSheetAsync() {
     return false;
   }
 }
+
+
 
 function addTransactionRecord(txObj) {
   transactions = [txObj, ...transactions.filter((t) => t.id !== txObj.id)];
@@ -1246,9 +1279,14 @@ function formatINR(n) {
 function renderLedgerAndDashboard() {
   const dateVal = el.dateFilter?.value || "";
   const q = (el.searchInput?.value || "").trim().toLowerCase();
-  const rows = transactions.filter(
-    (t) => (!dateVal || t.date === dateVal) && (!q || String(t.product || "").toLowerCase().includes(q))
-  );
+
+  const rows = transactions
+    .filter((t) => (!dateVal || t.date === dateVal) && (!q || String(t.product || "").toLowerCase().includes(q)))
+    .sort((a, b) => {
+      const dateCmp = String(b.date || "").localeCompare(String(a.date || ""));
+      if (dateCmp !== 0) return dateCmp;
+      return String(b.id || "").localeCompare(String(a.id || ""));
+    });
 
   const sales = rows.reduce((s, t) => s + (t.bill === "" ? 0 : Number(t.bill)), 0);
   const recv = rows.reduce((s, t) => s + (t.received === "" ? 0 : Number(t.received)), 0);
@@ -1264,7 +1302,23 @@ function renderLedgerAndDashboard() {
   el.txTbody.innerHTML = "";
   el.emptyState?.classList.toggle("hidden", rows.length > 0);
 
+  let lastDate = null;
   rows.forEach((tx) => {
+    const rowDate = tx.date || "No Date";
+    // Insert a date group header when viewing multiple dates
+    if (!dateVal && rowDate !== lastDate) {
+      lastDate = rowDate;
+      const dayRows = rows.filter((r) => (r.date || "No Date") === rowDate);
+      const dayTotal = dayRows.reduce((s, r) => s + (r.bill === "" ? 0 : Number(r.bill)), 0);
+      const groupTr = document.createElement("tr");
+      groupTr.className = "date-group-row";
+      groupTr.innerHTML = `
+        <td colspan="7" style="background: rgba(14,165,233,0.12); font-weight: 700; padding: 8px 12px;">
+          ${escapeHTML(rowDate)} — ${dayRows.length} txn(s) | Day Total: ${formatINR(dayTotal)}
+        </td>`;
+      el.txTbody.appendChild(groupTr);
+    }
+
     const tr = document.createElement("tr");
     tr.innerHTML = `
       <td>${escapeHTML(tx.date || "")}</td>
