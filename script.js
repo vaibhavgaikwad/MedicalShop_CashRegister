@@ -1,9 +1,9 @@
 (() => {
-  const APP_VERSION = "1.4.0";
+  const APP_VERSION = "1.4.1";
   const STORAGE_KEY = "medical_shop_entries_v1";
   const VERSION_LOG_KEY = "medical_shop_version_history_v1";
   const THEME_KEY = "medical_shop_theme";
-  const APPS_SCRIPT_URL = (window.APP_CONFIG && window.APP_CONFIG.APPS_SCRIPT_URL) || "";
+  const SCRIPT_URL_STORAGE_KEY = "medical_shop_apps_script_url";
 
   // DOM Elements
   const langSelect = document.getElementById("langSelect");
@@ -51,6 +51,67 @@
   let mediaStream = null;
   let meterRAF = null;
 
+  // Dynamic Configuration Resolver
+  function isValidScriptUrl(url) {
+    if (typeof url !== "string") return false;
+    const trimmed = url.trim();
+    if (!trimmed || trimmed.includes("__APPS_SCRIPT_URL__") || trimmed.includes("${{")) {
+      return false;
+    }
+    return /^https:\/\/script\.google\.com\/macros\/s\/[^/]+\/exec(?:\?.*)?$/i.test(trimmed) ||
+      /^https:\/\/script\.googleusercontent\.com\/macros\/s\/[^/]+\/exec(?:\?.*)?$/i.test(trimmed);
+  }
+
+  function getAppsScriptUrl() {
+    const candidates = [
+      window.APP_CONFIG && window.APP_CONFIG.APPS_SCRIPT_URL,
+      window.APP_CONFIG && window.APP_CONFIG.appsScriptUrl,
+      window.APPS_SCRIPT_URL,
+      document.querySelector('meta[name="apps-script-url"]')?.getAttribute("content"),
+      new URLSearchParams(window.location.search).get("scriptUrl"),
+      localStorage.getItem(SCRIPT_URL_STORAGE_KEY)
+    ];
+
+    for (const candidate of candidates) {
+      if (typeof candidate === "string" && candidate.trim()) {
+        const cleaned = candidate.trim();
+        if (isValidScriptUrl(cleaned) || /^https?:\/\//i.test(cleaned)) {
+          return cleaned;
+        }
+      }
+    }
+    return "";
+  }
+
+  function setAppsScriptUrl(url) {
+    const cleaned = (url || "").trim();
+    if (!cleaned) {
+      localStorage.removeItem(SCRIPT_URL_STORAGE_KEY);
+      return "";
+    }
+    localStorage.setItem(SCRIPT_URL_STORAGE_KEY, cleaned);
+    window.APP_CONFIG = { ...(window.APP_CONFIG || {}), APPS_SCRIPT_URL: cleaned };
+    return cleaned;
+  }
+
+  function promptForScriptUrlIfMissing() {
+    const current = getAppsScriptUrl();
+    if (current) return current;
+    const entered = window.prompt(
+      "Google Apps Script Web App URL is not configured.\nPaste your deployment URL (https://script.google.com/macros/s/.../exec):"
+    );
+    if (entered && entered.trim()) {
+      return setAppsScriptUrl(entered.trim());
+    }
+    return "";
+  }
+
+  window.MedicalShopConfig = {
+    getUrl: getAppsScriptUrl,
+    setUrl: setAppsScriptUrl,
+    clearUrl: () => setAppsScriptUrl("")
+  };
+
   // Date & Time Helpers
   function getTodayISO() {
     const now = new Date();
@@ -74,9 +135,9 @@
     });
   }
 
-  dateFilter.value = getTodayISO();
+  if (dateFilter) dateFilter.value = getTodayISO();
 
-  // Version Tracking Helpers (non-destructive to cash-register entries)
+  // Version Tracking Helpers
   function recordVersionCheckpoint(reason = "boot") {
     try {
       const history = JSON.parse(localStorage.getItem(VERSION_LOG_KEY)) || [];
@@ -131,7 +192,7 @@
     });
   }
 
-  // Multilingual Spoken Number Parser (English, Hinglish, Marathi Devanagari)
+  // Multilingual Spoken Number Parser
   const WORD_NUM_MAP = {
     "zero": 0, "झिरो": 0, "शून्य": 0,
     "one": 1, "वन": 1, "एक": 1,
@@ -214,16 +275,18 @@
     if (!syncStatus) return;
     syncStatus.className = `sync-badge ${state}`;
     syncStatus.textContent = label;
+    syncStatus.title = getAppsScriptUrl() ? `Endpoint: ${getAppsScriptUrl()}` : "No Apps Script URL configured";
   }
 
   async function syncToSheetAsync(action, payload) {
-    if (!APPS_SCRIPT_URL) {
+    const scriptUrl = getAppsScriptUrl();
+    if (!scriptUrl) {
       setSyncBadge("offline", "Local");
       return;
     }
     setSyncBadge("syncing", "Syncing...");
     try {
-      await fetch(APPS_SCRIPT_URL, {
+      await fetch(scriptUrl, {
         method: "POST",
         mode: "no-cors",
         headers: { "Content-Type": "application/json" },
@@ -236,14 +299,21 @@
     }
   }
 
-  async function loadFromSheetByDate(isoDate) {
-    if (!APPS_SCRIPT_URL) {
-      alert("Google Apps Script URL is not configured.");
+  async function loadFromSheetByDate(isoDate, allowPrompt = true) {
+    let scriptUrl = getAppsScriptUrl();
+    if (!scriptUrl && allowPrompt) {
+      scriptUrl = promptForScriptUrlIfMissing();
+    }
+    if (!scriptUrl) {
+      setSyncBadge("offline", "No URL");
+      alert("Google Apps Script URL is not configured. Set window.APP_CONFIG.APPS_SCRIPT_URL or save it via MedicalShopConfig.setUrl(url).");
       return;
     }
+
     setSyncBadge("syncing", "Loading...");
     try {
-      const res = await fetch(`${APPS_SCRIPT_URL}?date=${encodeURIComponent(isoDate)}`);
+      const separator = scriptUrl.includes("?") ? "&" : "?";
+      const res = await fetch(`${scriptUrl}${separator}date=${encodeURIComponent(isoDate)}`);
       const data = await res.json();
       if (Array.isArray(data)) {
         const otherDates = entries.filter((e) => e.date !== isoDate);
@@ -251,11 +321,13 @@
         saveLocalEntries();
         renderTable();
         setSyncBadge("online", "Synced");
+      } else {
+        throw new Error("Expected array response from Apps Script");
       }
     } catch (err) {
       console.error("Load error:", err);
       setSyncBadge("offline", "Sync Failed");
-      alert("Could not load entries from Google Sheet.");
+      alert("Could not load entries from Google Sheet. Check Web App deployment permissions and URL.");
     }
   }
 
@@ -272,7 +344,7 @@
 
     const newEntry = {
       id: "TXN-" + Date.now(),
-      date: dateFilter.value || getTodayISO(),
+      date: (dateFilter && dateFilter.value) || getTodayISO(),
       time: getCurrentTime(),
       product: parsed.product,
       billAmount: parsed.billAmount,
@@ -301,8 +373,8 @@
 
   // Render Table & Totals
   function renderTable() {
-    const selectedDate = dateFilter.value;
-    const query = searchInput.value.trim().toLowerCase();
+    const selectedDate = dateFilter ? dateFilter.value : "";
+    const query = searchInput ? searchInput.value.trim().toLowerCase() : "";
 
     const filtered = entries.filter((item) => {
       const matchDate = !selectedDate || item.date === selectedDate;
@@ -402,87 +474,99 @@
   });
 
   // Filters & Toolbar
-  dateFilter.addEventListener("change", renderTable);
-  searchInput.addEventListener("input", renderTable);
-  loadSheetBtn.addEventListener("click", () => loadFromSheetByDate(dateFilter.value || getTodayISO()));
+  if (dateFilter) dateFilter.addEventListener("change", renderTable);
+  if (searchInput) searchInput.addEventListener("input", renderTable);
+  if (loadSheetBtn) {
+    loadSheetBtn.addEventListener("click", () => {
+      loadFromSheetByDate((dateFilter && dateFilter.value) || getTodayISO(), true);
+    });
+  }
 
   // Export Excel (SheetJS)
-  exportExcelBtn.addEventListener("click", () => {
-    const selectedDate = dateFilter.value || getTodayISO();
-    const dayEntries = entries.filter((e) => e.date === selectedDate);
-    if (dayEntries.length === 0) {
-      alert("No entries to export for this date.");
-      return;
-    }
-    const rows = dayEntries.map((e) => ({
-      ID: e.id,
-      Date: e.date,
-      Time: e.time,
-      Product: e.product,
-      "Bill Amount": e.billAmount,
-      "Received Amount": e.receivedAmount,
-      Change: e.change
-    }));
-    const ws = XLSX.utils.json_to_sheet(rows);
-    const wb = XLSX.utils.book_new();
-    XLSX.utils.book_append_sheet(wb, ws, "Sales");
-    XLSX.writeFile(wb, `MedicalShop_${formatDisplayDate(selectedDate)}.xlsx`);
-  });
+  if (exportExcelBtn) {
+    exportExcelBtn.addEventListener("click", () => {
+      const selectedDate = (dateFilter && dateFilter.value) || getTodayISO();
+      const dayEntries = entries.filter((e) => e.date === selectedDate);
+      if (dayEntries.length === 0) {
+        alert("No entries to export for this date.");
+        return;
+      }
+      const rows = dayEntries.map((e) => ({
+        ID: e.id,
+        Date: e.date,
+        Time: e.time,
+        Product: e.product,
+        "Bill Amount": e.billAmount,
+        "Received Amount": e.receivedAmount,
+        Change: e.change
+      }));
+      const ws = XLSX.utils.json_to_sheet(rows);
+      const wb = XLSX.utils.book_new();
+      XLSX.utils.book_append_sheet(wb, ws, "Sales");
+      XLSX.writeFile(wb, `MedicalShop_${formatDisplayDate(selectedDate)}.xlsx`);
+    });
+  }
 
   // Backup / Restore JSON
-  backupJsonBtn.addEventListener("click", () => {
-    const payload = {
-      version: APP_VERSION,
-      exportedAt: new Date().toISOString(),
-      entries
-    };
-    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
-    const url = URL.createObjectURL(blob);
-    const a = document.createElement("a");
-    a.href = url;
-    a.download = `MedicalShop_v${APP_VERSION}_${formatDisplayDate(getTodayISO())}.json`;
-    a.click();
-    URL.revokeObjectURL(url);
-  });
+  if (backupJsonBtn) {
+    backupJsonBtn.addEventListener("click", () => {
+      const payload = {
+        version: APP_VERSION,
+        exportedAt: new Date().toISOString(),
+        entries
+      };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = url;
+      a.download = `MedicalShop_v${APP_VERSION}_${formatDisplayDate(getTodayISO())}.json`;
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+  }
 
-  restoreJsonInput.addEventListener("change", (e) => {
-    const file = e.target.files[0];
-    if (!file) return;
-    const reader = new FileReader();
-    reader.onload = () => {
-      try {
-        const parsed = JSON.parse(reader.result);
-        const restored = Array.isArray(parsed)
-          ? parsed
-          : Array.isArray(parsed && parsed.entries)
-            ? parsed.entries
-            : null;
-        if (restored) {
-          entries = restored;
-          saveLocalEntries();
-          renderTable();
-          alert(`Restored ${restored.length} entries.`);
-        } else {
-          alert("Unrecognized JSON backup structure.");
+  if (restoreJsonInput) {
+    restoreJsonInput.addEventListener("change", (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        try {
+          const parsed = JSON.parse(reader.result);
+          const restored = Array.isArray(parsed)
+            ? parsed
+            : Array.isArray(parsed && parsed.entries)
+              ? parsed.entries
+              : null;
+          if (restored) {
+            entries = restored;
+            saveLocalEntries();
+            renderTable();
+            alert(`Restored ${restored.length} entries.`);
+          } else {
+            alert("Unrecognized JSON backup structure.");
+          }
+        } catch {
+          alert("Invalid JSON backup file.");
         }
-      } catch {
-        alert("Invalid JSON backup file.");
-      }
-    };
-    reader.readAsText(file);
-    e.target.value = "";
-  });
+      };
+      reader.readAsText(file);
+      e.target.value = "";
+    });
+  }
 
   // Clear All Confirmation Modal
-  clearAllBtn.addEventListener("click", () => clearModal.classList.remove("hidden"));
-  cancelClearBtn.addEventListener("click", () => clearModal.classList.add("hidden"));
-  confirmClearBtn.addEventListener("click", () => {
-    const selectedDate = dateFilter.value;
-    entries = selectedDate ? entries.filter((e) => e.date !== selectedDate) : [];
-    saveLocalEntries();
-    renderTable();
-    clearModal.classList.add("hidden");
-  });
+  if (clearAllBtn) clearAllBtn.addEventListener("click", () => clearModal.classList.remove("hidden"));
+  if (cancelClearBtn) cancelClearBtn.addEventListener("click", () => clearModal.classList.add("hidden"));
+  if (confirmClearBtn) {
+    confirmClearBtn.addEventListener("click", () => {
+      const selectedDate = dateFilter ? dateFilter.value : "";
+      entries = selectedDate ? entries.filter((e) => e.date !== selectedDate) : [];
+      saveLocalEntries();
+      renderTable();
+      clearModal.classList.add("hidden");
+    });
+  }
 
   // Continuous Voice Recording + Mic Meter
   async function startMicMeter() {
@@ -510,7 +594,7 @@
 
   function stopMicMeter() {
     if (meterRAF) cancelAnimationFrame(meterRAF);
-    micMeter.style.width = "0%";
+    if (micMeter) micMeter.style.width = "0%";
     if (mediaStream) {
       mediaStream.getTracks().forEach((t) => t.stop());
       mediaStream = null;
@@ -574,36 +658,41 @@
     return rec;
   }
 
-  recordBtn.addEventListener("click", () => {
-    if (!isRecording) {
-      manualStop = false;
-      isRecording = true;
-      recordBtn.classList.add("recording");
-      recordBtnText.textContent = "Stop Voice";
-      recognition = setupRecognition();
-      if (recognition) {
-        try { recognition.start(); } catch {}
-        startMicMeter();
+  if (recordBtn) {
+    recordBtn.addEventListener("click", () => {
+      if (!isRecording) {
+        manualStop = false;
+        isRecording = true;
+        recordBtn.classList.add("recording");
+        recordBtnText.textContent = "Stop Voice";
+        recognition = setupRecognition();
+        if (recognition) {
+          try { recognition.start(); } catch {}
+          startMicMeter();
+        }
+      } else {
+        manualStop = true;
+        isRecording = false;
+        recordBtn.classList.remove("recording");
+        recordBtnText.textContent = "Start Voice";
+        if (recognition) {
+          try { recognition.stop(); } catch {}
+        }
+        stopMicMeter();
+        voiceStatus.textContent = "Stopped.";
       }
-    } else {
-      manualStop = true;
-      isRecording = false;
-      recordBtn.classList.remove("recording");
-      recordBtnText.textContent = "Start Voice";
-      if (recognition) {
-        try { recognition.stop(); } catch {}
-      }
-      stopMicMeter();
-      voiceStatus.textContent = "Stopped.";
-    }
-  });
+    });
+  }
 
-  langSelect.addEventListener("change", () => {
-    if (recognition) recognition.lang = langSelect.value;
-  });
+  if (langSelect) {
+    langSelect.addEventListener("change", () => {
+      if (recognition) recognition.lang = langSelect.value;
+    });
+  }
 
   // Initial Render
   renderVersionBadge();
   recordVersionCheckpoint("init");
+  setSyncBadge(getAppsScriptUrl() ? "online" : "offline", getAppsScriptUrl() ? "Configured" : "Local");
   renderTable();
 })();
