@@ -1,18 +1,25 @@
 /**
- * MedVoice POS — Low-Latency Voice Cash Register (iOS Permission-Modal-Free)
- * - Zero localStorage (in-memory Transactional History + SheetJS .xlsx export)
- * - Primary: Web Speech API (mr-IN / hi-IN / en-IN) without conflicting getUserMedia calls
- * - Optional: ElevenLabs STT (UI xi-api-key) / sherpa-onnx slot
- * - On iOS/WebKit: never pops open the permission modal; uses non-blocking alerts & keyboard dictation
+ * MedVoice POS — Google Sheet Auto-Sync + IndexedDB Mirror
+ * Sheet Columns: ID | Date | Time | Product | Bill Amount | Received Amount | Change
+ * - Zero localStorage
+ * - Only mandatory rule: Bill Amount > 0 (Product, Received Amount, Change are optional)
+ * - Auto-syncs add/update/delete/clearAll to Google Apps Script Web App URL
  */
 
+const DEFAULT_APPS_SCRIPT_URL = "https://script.google.com/macros/s/AKfycbyBftNdVltft1v-1eZj0gLuGJF8eDsZml_EKhrLX1kAEE2vgw11rI7AbenqEneI5E-zLQ/exec";
 const ELEVENLABS_STT_URL = "https://api.elevenlabs.io/v1/speech-to-text";
 const ELEVENLABS_STT_MODEL = "scribe_v1";
 const SHERPA_WASM_BASE_URL = "";
 
+const DB_NAME = "MedVoicePOS_DB";
+const DB_VERSION = 1;
+const STORE_NAME = "transactions";
+
 const NON_SPEECH_TAG_RE =
   /^\s*[\[(](?:speaking in foreign language|music|applause|laughter|silence|inaudible|noise|foreign)[\])]\s*$/i;
 
+let appsScriptUrl = getInitialScriptUrl();
+let dbPromise = null;
 let transactions = [];
 let entryQueue = [];
 let queueTotalCount = 0;
@@ -36,6 +43,15 @@ let lastVoiceDetectedAt = 0;
 let segmentHadVoice = false;
 let isTranscribing = false;
 let sherpaReady = false;
+
+function getInitialScriptUrl() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    return params.get("api") || DEFAULT_APPS_SCRIPT_URL;
+  } catch (_) {
+    return DEFAULT_APPS_SCRIPT_URL;
+  }
+}
 
 const el = {
   currentDate: document.getElementById("current-date"),
@@ -79,8 +95,354 @@ const el = {
   confirmClearBtn: document.getElementById("confirm-clear-btn")
 };
 
+let sheetUrlInput = null;
+let sheetStatusPill = null;
 let micPermModal = null;
 
+// --- Field Helpers & Single Mandatory Rule (Bill Amount > 0) ---
+function toOptionalNumber(val) {
+  if (val === null || val === undefined) return "";
+  const trimmed = String(val).trim();
+  if (trimmed === "") return "";
+  const n = Number(trimmed);
+  return Number.isNaN(n) ? "" : n;
+}
+
+function isValidBillAmount(val) {
+  const n = toOptionalNumber(val);
+  return n !== "" && Number(n) > 0;
+}
+
+function computeOptionalChange(bill, received) {
+  if (bill === "" || received === "") return "";
+  return Number((Number(received) - Number(bill)).toFixed(2));
+}
+
+function applyMandatoryBillRule() {
+  if (el.fieldProduct) el.fieldProduct.removeAttribute("required");
+  if (el.fieldReceived) el.fieldReceived.removeAttribute("required");
+  if (el.fieldChange) el.fieldChange.removeAttribute("required");
+  if (el.fieldBill) {
+    el.fieldBill.setAttribute("required", "");
+    el.fieldBill.setAttribute("min", "0.01");
+  }
+}
+
+// --- Google Sheet UI Bar & Sync ---
+function injectGoogleSheetBar() {
+  if (document.getElementById("google-sheet-bar")) return;
+  const anchor = document.querySelector(".api-panel") || document.querySelector(".top-bar");
+  if (!anchor || !anchor.parentElement) return;
+
+  const bar = document.createElement("section");
+  bar.id = "google-sheet-bar";
+  bar.className = "panel api-panel";
+  bar.setAttribute("aria-label", "Google Sheet Auto-Sync");
+  bar.innerHTML = `
+    <div class="api-bar">
+      <div class="form-group api-key-group">
+        <label for="google-sheet-url-input">Google Sheet Web App URL (Auto-Sync)</label>
+        <input
+          type="url"
+          id="google-sheet-url-input"
+          placeholder="https://script.google.com/macros/s/.../exec"
+          autocomplete="off"
+        />
+      </div>
+      <button id="connect-google-sheet-btn" class="btn btn-primary" type="button">Connect &amp; Sync</button>
+      <span id="google-sheet-status" class="status-pill">Not Connected</span>
+    </div>
+  `;
+  anchor.parentElement.insertBefore(bar, anchor.nextSibling);
+
+  sheetUrlInput = bar.querySelector("#google-sheet-url-input");
+  sheetStatusPill = bar.querySelector("#google-sheet-status");
+  if (sheetUrlInput) sheetUrlInput.value = appsScriptUrl;
+
+  bar.querySelector("#connect-google-sheet-btn")?.addEventListener("click", async () => {
+    const url = (sheetUrlInput?.value || "").trim();
+    if (!url.startsWith("https://script.google.com/")) {
+      showAlert("error", "Enter a valid Google Apps Script Web App URL (https://script.google.com/...).");
+      return;
+    }
+    appsScriptUrl = url;
+    try {
+      const nextUrl = new URL(window.location.href);
+      nextUrl.searchParams.set("api", url);
+      window.history.replaceState({}, "", nextUrl.toString());
+    } catch (_) {}
+    await fetchFromGoogleSheet();
+  });
+
+  updateSheetStatus(Boolean(appsScriptUrl), appsScriptUrl ? "Sheet Ready" : "Not Connected");
+}
+
+function updateSheetStatus(ok, text) {
+  if (!sheetStatusPill) return;
+  sheetStatusPill.textContent = text;
+  sheetStatusPill.classList.toggle("ready", Boolean(ok));
+}
+
+async function fetchFromGoogleSheet() {
+  if (!appsScriptUrl) {
+    updateSheetStatus(false, "Not Connected");
+    return false;
+  }
+  updateSheetStatus(true, "Syncing...");
+  try {
+    const res = await fetch(appsScriptUrl, { method: "GET" });
+    const data = await res.json();
+    if (data.status === "ok" && Array.isArray(data.transactions)) {
+      transactions = data.transactions.map((row) => {
+        const bill = toOptionalNumber(row.bill);
+        const received = toOptionalNumber(row.received);
+        const change =
+          row.change === "" || row.change === undefined
+            ? computeOptionalChange(bill, received)
+            : toOptionalNumber(row.change);
+        return {
+          id: String(row.id || `tx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`),
+          date: String(row.date || ""),
+          time: String(row.time || ""),
+          product: String(row.product || ""),
+          bill,
+          received,
+          change
+        };
+      });
+      await replaceAllInDB(transactions);
+      updateSheetStatus(true, "Sheet Connected");
+      renderLedgerAndDashboard();
+      return true;
+    }
+    throw new Error(data.message || "Unexpected response");
+  } catch (err) {
+    updateSheetStatus(false, "Sync Error");
+    showAlert("warning", `Google Sheet sync failed (${err.message}). Saved locally in IndexedDB.`);
+    return false;
+  }
+}
+
+async function sendSheetMutation(payload) {
+  if (!appsScriptUrl) return false;
+  updateSheetStatus(true, "Saving...");
+  try {
+    const res = await fetch(appsScriptUrl, {
+      method: "POST",
+      headers: { "Content-Type": "text/plain;charset=utf-8" },
+      body: JSON.stringify(payload)
+    });
+    const data = await res.json();
+    if (data.status !== "ok") throw new Error(data.message || "Write failed");
+    updateSheetStatus(true, "Sheet Synced");
+    return true;
+  } catch (err) {
+    updateSheetStatus(false, "Sync Error");
+    showAlert("warning", `Google Sheet write error (${err.message}). Saved locally.`);
+    return false;
+  }
+}
+
+// --- IndexedDB Persistence Layer ---
+function openHistoryDB() {
+  if (dbPromise) return dbPromise;
+  if (typeof indexedDB === "undefined") {
+    dbPromise = Promise.resolve(null);
+    return dbPromise;
+  }
+
+  dbPromise = new Promise((resolve) => {
+    try {
+      const req = indexedDB.open(DB_NAME, DB_VERSION);
+      req.onupgradeneeded = () => {
+        const db = req.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          const store = db.createObjectStore(STORE_NAME, { keyPath: "id" });
+          store.createIndex("date", "date", { unique: false });
+        }
+      };
+      req.onsuccess = () => resolve(req.result);
+      req.onerror = () => resolve(null);
+    } catch (_) {
+      resolve(null);
+    }
+  });
+  return dbPromise;
+}
+
+async function loadHistoryFromDB() {
+  const db = await openHistoryDB();
+  if (!db) return [];
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readonly");
+      const req = tx.objectStore(STORE_NAME).getAll();
+      req.onsuccess = () => {
+        const rows = Array.isArray(req.result) ? req.result : [];
+        rows.sort((a, b) => String(b.id).localeCompare(String(a.id)));
+        resolve(rows);
+      };
+      req.onerror = () => resolve([]);
+    } catch (_) {
+      resolve([]);
+    }
+  });
+}
+
+async function replaceAllInDB(rows) {
+  const db = await openHistoryDB();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      const store = tx.objectStore(STORE_NAME);
+      store.clear();
+      rows.forEach((r) => store.put(r));
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+async function saveTxToDB(txObj) {
+  const db = await openHistoryDB();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).put(txObj);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+async function deleteTxFromDB(id) {
+  const db = await openHistoryDB();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).delete(id);
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+async function clearHistoryDB() {
+  const db = await openHistoryDB();
+  if (!db) return;
+  return new Promise((resolve) => {
+    try {
+      const tx = db.transaction(STORE_NAME, "readwrite");
+      tx.objectStore(STORE_NAME).clear();
+      tx.oncomplete = () => resolve(true);
+      tx.onerror = () => resolve(false);
+    } catch (_) {
+      resolve(false);
+    }
+  });
+}
+
+function addTransactionRecord(txObj) {
+  transactions = [txObj, ...transactions.filter((t) => t.id !== txObj.id)];
+  saveTxToDB(txObj);
+  sendSheetMutation({ action: "add", transaction: txObj });
+}
+
+function updateTransactionRecord(txObj) {
+  transactions = transactions.map((t) => (t.id === txObj.id ? txObj : t));
+  saveTxToDB(txObj);
+  sendSheetMutation({ action: "update", transaction: txObj });
+}
+
+function removeTransactionRecord(id) {
+  transactions = transactions.filter((t) => t.id !== id);
+  deleteTxFromDB(id);
+  sendSheetMutation({ action: "delete", id });
+}
+
+function injectBackupControls() {
+  const toolbar = el.clearAllBtn && el.clearAllBtn.parentElement;
+  if (!toolbar || document.getElementById("export-json-btn")) return;
+
+  const exportBtn = document.createElement("button");
+  exportBtn.id = "export-json-btn";
+  exportBtn.type = "button";
+  exportBtn.className = "btn btn-outline";
+  exportBtn.textContent = "Backup JSON";
+  exportBtn.addEventListener("click", () => {
+    const blob = new Blob([JSON.stringify(transactions, null, 2)], { type: "application/json" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `MedVoice_History_${getTodayISO()}.json`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  });
+
+  const importInput = document.createElement("input");
+  importInput.id = "import-json-input";
+  importInput.type = "file";
+  importInput.accept = "application/json";
+  importInput.style.display = "none";
+
+  const importBtn = document.createElement("button");
+  importBtn.id = "import-json-btn";
+  importBtn.type = "button";
+  importBtn.className = "btn btn-outline";
+  importBtn.textContent = "Restore JSON";
+  importBtn.addEventListener("click", () => importInput.click());
+
+  importInput.addEventListener("change", async () => {
+    const file = importInput.files && importInput.files[0];
+    if (!file) return;
+    try {
+      const parsed = JSON.parse(await file.text());
+      if (!Array.isArray(parsed)) throw new Error("Invalid backup file.");
+      let savedCount = 0;
+      for (const item of parsed) {
+        if (!item || !item.id) continue;
+        const bill = toOptionalNumber(item.bill);
+        if (!isValidBillAmount(bill)) continue;
+        const received = toOptionalNumber(item.received);
+        const clean = {
+          id: String(item.id),
+          date: String(item.date || ""),
+          time: String(item.time || ""),
+          product: String(item.product || ""),
+          bill,
+          received,
+          change:
+            item.change === "" || item.change === undefined
+              ? computeOptionalChange(bill, received)
+              : toOptionalNumber(item.change)
+        };
+        addTransactionRecord(clean);
+        savedCount++;
+      }
+      renderLedgerAndDashboard();
+      showAlert("success", `Restored ${savedCount} valid record(s) (Bill Amount > 0).`);
+    } catch (err) {
+      showAlert("error", `Restore failed: ${err.message}`);
+    } finally {
+      importInput.value = "";
+    }
+  });
+
+  toolbar.insertBefore(exportBtn, el.clearAllBtn);
+  toolbar.insertBefore(importBtn, el.clearAllBtn);
+  toolbar.insertBefore(importInput, el.clearAllBtn);
+}
+
+// --- Device & Permission Helpers ---
 function isIOSDevice() {
   const ua = navigator.userAgent || "";
   return (
@@ -91,9 +453,7 @@ function isIOSDevice() {
 
 function isPermissionDeniedError(errOrCode) {
   const val =
-    typeof errOrCode === "string"
-      ? errOrCode
-      : errOrCode?.name || errOrCode?.error || "";
+    typeof errOrCode === "string" ? errOrCode : errOrCode?.name || errOrCode?.error || "";
   return (
     val === "NotAllowedError" ||
     val === "PermissionDeniedError" ||
@@ -151,7 +511,6 @@ function createMicPermissionModal() {
 }
 
 function maybeOpenMicPermissionModal() {
-  // Never pop the permission modal on iOS; use keyboard dictation or non-blocking banner instead
   if (isIOSDevice()) return;
   createMicPermissionModal().classList.remove("hidden");
 }
@@ -201,11 +560,7 @@ function upgradeEngineOptions() {
     el.sttEngine.appendChild(opt);
   });
 
-  if (ios) {
-    el.sttEngine.value = getApiKey() ? "elevenlabs" : hasWebSpeech ? "webspeech" : "elevenlabs";
-  } else {
-    el.sttEngine.value = hasWebSpeech ? "webspeech" : "elevenlabs";
-  }
+  el.sttEngine.value = ios && getApiKey() ? "elevenlabs" : hasWebSpeech ? "webspeech" : "elevenlabs";
 }
 
 function upgradeLangOptions() {
@@ -427,7 +782,7 @@ function formatProductName(raw) {
     .replace(/^(?:apne liya|aapne liya|customer took|medicine|item|product|दवा|गोली|आपने लिया|ग्राहकाने घेतले|घेतले)\s+/i, "")
     .replace(/[,:\-]+$/g, "")
     .trim();
-  if (!cleaned) return "General Medicine";
+  if (!cleaned) return "";
   return cleaned.split(/\s+/).map((w) => w.charAt(0).toUpperCase() + w.slice(1)).join(" ");
 }
 
@@ -446,11 +801,14 @@ function extractMultipleTransactions(rawText) {
     const bMatch = part.match(billRe);
     const rMatch = part.match(recvRe);
     if (bMatch || rMatch) {
-      const bill = bMatch ? parseFloat(bMatch[1]) : parseFloat(rMatch[1]);
-      const received = rMatch ? parseFloat(rMatch[1]) : bill;
+      const bill = bMatch ? parseFloat(bMatch[1]) : "";
+      const received = rMatch ? parseFloat(rMatch[1]) : "";
+      if (!isValidBillAmount(bill)) return;
       entries.push({
         product: formatProductName(part.split(kwRe)[0] || ""),
-        bill, received, change: Number((received - bill).toFixed(2))
+        bill,
+        received,
+        change: computeOptionalChange(bill, received)
       });
       return;
     }
@@ -461,7 +819,9 @@ function extractMultipleTransactions(rawText) {
       if (!piece) continue;
       if (/^\d+(?:\.\d+)?$/.test(piece)) {
         const val = parseFloat(piece);
-        entries.push({ product: formatProductName(label), bill: val, received: val, change: 0 });
+        if (isValidBillAmount(val)) {
+          entries.push({ product: formatProductName(label), bill: val, received: "", change: "" });
+        }
         label = "";
       } else {
         label += " " + piece;
@@ -491,10 +851,9 @@ function acceptFinalTranscript(rawText) {
   if (el.transcriptInput) el.transcriptInput.value = clean;
   const entries = extractMultipleTransactions(clean);
   if (entries.length) enqueueEntriesOneByOne(entries);
-  else showAlert("warning", `Heard: "${clean}" — no amount detected.`);
 }
 
-// --- Fast Web Speech API (No concurrent getUserMedia) ---
+// --- Fast Web Speech API ---
 function startWebSpeechLoop() {
   const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
   if (!SR) {
@@ -794,20 +1153,25 @@ async function startRecording() {
   startMediaSegment();
 }
 
-// --- One-by-One Queue & History ---
+// --- One-by-One Queue & History (Bill Amount > 0 Mandatory) ---
 function populateEntryCard(item, step, total) {
   if (el.editId) el.editId.value = "";
   if (el.entryCardTitle) {
     el.entryCardTitle.textContent = total > 1 ? `Transaction Entry (${step} of ${total})` : "Transaction Entry";
   }
-  if (el.fieldProduct) el.fieldProduct.value = item.product;
-  if (el.fieldBill) el.fieldBill.value = item.bill;
-  if (el.fieldReceived) el.fieldReceived.value = item.received;
-  recalculateChangeAndValidate(false);
+  if (el.fieldProduct) el.fieldProduct.value = item.product ?? "";
+  if (el.fieldBill) el.fieldBill.value = item.bill ?? "";
+  if (el.fieldReceived) el.fieldReceived.value = item.received ?? "";
+  recalculateChange();
 }
 
 function enqueueEntriesOneByOne(entries) {
-  entryQueue = entryQueue.concat(entries);
+  const validEntries = (entries || []).filter((item) => isValidBillAmount(item.bill));
+  if (!validEntries.length) {
+    showAlert("warning", "Bill Amount must be greater than 0 to save.");
+    return;
+  }
+  entryQueue = entryQueue.concat(validEntries);
   queueTotalCount = entryQueue.length;
   if (!isProcessingQueue) processNextQueuedEntry();
 }
@@ -825,24 +1189,28 @@ function processNextQueuedEntry() {
   const step = queueTotalCount - entryQueue.length;
   populateEntryCard(item, step, queueTotalCount);
 
-  if (item.received < item.bill) {
-    showAlert("warning", `Entry ${step}: Amount received is less than bill amount (${item.product})`);
-    queueTimer = setTimeout(processNextQueuedEntry, 350);
+  const bill = toOptionalNumber(item.bill);
+  if (!isValidBillAmount(bill)) {
+    showAlert("warning", `Skipped entry ${step}: Bill Amount must be > 0.`);
+    queueTimer = setTimeout(processNextQueuedEntry, 250);
     return;
   }
+
+  const received = toOptionalNumber(item.received);
+  const change = computeOptionalChange(bill, received);
 
   const tx = {
     id: `tx_${Date.now()}_${step}_${Math.random().toString(36).slice(2, 5)}`,
     date: getTodayISO(),
     time: formatTime12Hour(),
-    product: item.product,
-    bill: item.bill,
-    received: item.received,
-    change: Number((item.received - item.bill).toFixed(2))
+    product: item.product ?? "",
+    bill,
+    received,
+    change
   };
-  transactions.unshift(tx);
+  addTransactionRecord(tx);
   renderLedgerAndDashboard();
-  showAlert("success", `Added (${step}): ${tx.product} | Bill: ₹${tx.bill} | Change: ₹${tx.change}`);
+  showAlert("success", `Saved (${step}): ${tx.product || "(no product)"} | Bill: ₹${tx.bill}`);
 
   const nextDelay = entryQueue.length ? 180 : 450;
   queueTimer = setTimeout(() => {
@@ -855,25 +1223,14 @@ function processNextQueuedEntry() {
   }, nextDelay);
 }
 
-function recalculateChangeAndValidate(showErrors = true) {
-  const bill = parseFloat(el.fieldBill?.value ?? "");
-  const received = parseFloat(el.fieldReceived?.value ?? "");
+function recalculateChange() {
+  const bill = toOptionalNumber(el.fieldBill?.value);
+  const received = toOptionalNumber(el.fieldReceived?.value);
+  const change = computeOptionalChange(bill, received);
   if (el.fieldChange) {
-    if (!Number.isNaN(bill) && !Number.isNaN(received)) {
-      const chg = Number((received - bill).toFixed(2));
-      el.fieldChange.value = chg;
-      el.fieldChange.classList.toggle("negative", chg < 0);
-    } else {
-      el.fieldChange.value = "";
-      el.fieldChange.classList.remove("negative");
-    }
+    el.fieldChange.value = change;
+    el.fieldChange.classList.toggle("negative", change !== "" && Number(change) < 0);
   }
-  if (!showErrors) { hideAlert(); return !Number.isNaN(bill) && !Number.isNaN(received) && received >= bill; }
-  if (Number.isNaN(bill)) { showAlert("error", "Bill amount not found"); return false; }
-  if (Number.isNaN(received)) { showAlert("error", "Received amount not found"); return false; }
-  if (received < bill) { showAlert("warning", "Amount received is less than bill amount"); return false; }
-  hideAlert();
-  return true;
 }
 
 function showAlert(type, msg) {
@@ -905,17 +1262,20 @@ function escapeHTML(str) {
 }
 
 function formatINR(n) {
-  return "₹" + Number(n || 0).toLocaleString("en-IN", { maximumFractionDigits: 2 });
+  if (n === "" || n === null || n === undefined) return "—";
+  return "₹" + Number(n).toLocaleString("en-IN", { maximumFractionDigits: 2 });
 }
 
 function renderLedgerAndDashboard() {
   const dateVal = el.dateFilter?.value || "";
   const q = (el.searchInput?.value || "").trim().toLowerCase();
-  const rows = transactions.filter((t) => (!dateVal || t.date === dateVal) && (!q || t.product.toLowerCase().includes(q)));
+  const rows = transactions.filter(
+    (t) => (!dateVal || t.date === dateVal) && (!q || String(t.product || "").toLowerCase().includes(q))
+  );
 
-  const sales = rows.reduce((s, t) => s + Number(t.bill), 0);
-  const recv = rows.reduce((s, t) => s + Number(t.received), 0);
-  const chg = rows.reduce((s, t) => s + Number(t.change), 0);
+  const sales = rows.reduce((s, t) => s + (t.bill === "" ? 0 : Number(t.bill)), 0);
+  const recv = rows.reduce((s, t) => s + (t.received === "" ? 0 : Number(t.received)), 0);
+  const chg = rows.reduce((s, t) => s + (t.change === "" ? 0 : Number(t.change)), 0);
 
   if (el.statCount) el.statCount.textContent = rows.length;
   if (el.statSales) el.statSales.textContent = formatINR(sales);
@@ -930,9 +1290,9 @@ function renderLedgerAndDashboard() {
   rows.forEach((tx) => {
     const tr = document.createElement("tr");
     tr.innerHTML = `
-      <td>${escapeHTML(tx.date)}</td>
-      <td>${escapeHTML(tx.time)}</td>
-      <td><strong>${escapeHTML(tx.product)}</strong></td>
+      <td>${escapeHTML(tx.date || "")}</td>
+      <td>${escapeHTML(tx.time || "")}</td>
+      <td><strong>${escapeHTML(tx.product || "")}</strong></td>
       <td class="num">${formatINR(tx.bill)}</td>
       <td class="num">${formatINR(tx.received)}</td>
       <td class="num change-cell">${formatINR(tx.change)}</td>
@@ -950,13 +1310,22 @@ function exportToExcel() {
   const rows = transactions.filter((t) => t.date === target);
   if (!rows.length) { showAlert("warning", `No transactions for ${target}.`); return; }
   const sheetRows = rows.map((t) => ({
-    Date: t.date, Time: t.time, Product: t.product, "Bill Amount": t.bill, "Received Amount": t.received, Change: t.change
+    ID: t.id,
+    Date: t.date,
+    Time: t.time,
+    Product: t.product,
+    "Bill Amount": t.bill,
+    "Received Amount": t.received,
+    Change: t.change
   }));
   sheetRows.push({}, {
-    Date: "TOTALS", Time: "", Product: `Total Transactions: ${rows.length}`,
-    "Bill Amount": rows.reduce((s, t) => s + t.bill, 0),
-    "Received Amount": rows.reduce((s, t) => s + t.received, 0),
-    Change: rows.reduce((s, t) => s + t.change, 0)
+    ID: "TOTALS",
+    Date: "",
+    Time: "",
+    Product: `Total Transactions: ${rows.length}`,
+    "Bill Amount": rows.reduce((s, t) => s + (t.bill === "" ? 0 : Number(t.bill)), 0),
+    "Received Amount": rows.reduce((s, t) => s + (t.received === "" ? 0 : Number(t.received)), 0),
+    Change: rows.reduce((s, t) => s + (t.change === "" ? 0 : Number(t.change)), 0)
   });
   const wb = XLSX.utils.book_new();
   XLSX.utils.book_append_sheet(wb, XLSX.utils.json_to_sheet(sheetRows), "Daily Cash Register");
@@ -965,9 +1334,12 @@ function exportToExcel() {
 }
 
 function bindEvents() {
+  applyMandatoryBillRule();
+  injectGoogleSheetBar();
   upgradeEngineOptions();
   upgradeLangOptions();
   injectTestParserButton();
+  injectBackupControls();
   if (!isIOSDevice()) createMicPermissionModal();
   updateEngineStatus();
 
@@ -997,31 +1369,50 @@ function bindEvents() {
   el.reparseBtn?.addEventListener("click", () => {
     const entries = extractMultipleTransactions(el.transcriptInput?.value || "");
     if (entries.length) enqueueEntriesOneByOne(entries);
-    else showAlert("warning", "No amount detected in transcript.");
+    else showAlert("warning", "Bill Amount must be greater than 0 to save.");
   });
 
-  [el.fieldBill, el.fieldReceived].forEach((inp) =>
-    inp?.addEventListener("input", () => recalculateChangeAndValidate(true))
-  );
+  [el.fieldBill, el.fieldReceived].forEach((inp) => inp?.addEventListener("input", recalculateChange));
 
   el.form?.addEventListener("submit", (e) => {
     e.preventDefault();
     const multi = extractMultipleTransactions(el.transcriptInput?.value || "");
-    if (!el.editId?.value && multi.length > 1) { enqueueEntriesOneByOne(multi); return; }
-    if (!recalculateChangeAndValidate(true)) return;
-    const product = el.fieldProduct?.value.trim() || "General Medicine";
-    const bill = parseFloat(el.fieldBill.value);
-    const received = parseFloat(el.fieldReceived.value);
-    const change = Number((received - bill).toFixed(2));
+    if (!el.editId?.value && multi.length > 1) {
+      enqueueEntriesOneByOne(multi);
+      return;
+    }
+
+    const bill = toOptionalNumber(el.fieldBill?.value);
+    if (!isValidBillAmount(bill)) {
+      showAlert("error", "Bill Amount must be greater than 0 to save.");
+      el.fieldBill?.focus();
+      return;
+    }
+
+    const product = (el.fieldProduct?.value || "").trim();
+    const received = toOptionalNumber(el.fieldReceived?.value);
+    const change = computeOptionalChange(bill, received);
     const editId = el.editId?.value;
+
     if (editId) {
-      const idx = transactions.findIndex((t) => t.id === editId);
-      if (idx !== -1) transactions[idx] = { ...transactions[idx], product, bill, received, change };
+      const existing = transactions.find((t) => t.id === editId);
+      if (existing) {
+        updateTransactionRecord({ ...existing, product, bill, received, change });
+      }
     } else {
-      transactions.unshift({ id: `tx_${Date.now()}`, date: getTodayISO(), time: formatTime12Hour(), product, bill, received, change });
+      addTransactionRecord({
+        id: `tx_${Date.now()}_${Math.random().toString(36).slice(2, 5)}`,
+        date: getTodayISO(),
+        time: formatTime12Hour(),
+        product,
+        bill,
+        received,
+        change
+      });
     }
     clearEntryForm(false);
     renderLedgerAndDashboard();
+    showAlert("success", "Transaction saved.");
   });
 
   el.clearFormBtn?.addEventListener("click", () => clearEntryForm(true));
@@ -1031,22 +1422,25 @@ function bindEvents() {
     if (!btn) return;
     const { action, id } = btn.dataset;
     if (action === "delete") {
-      transactions = transactions.filter((t) => t.id !== id);
+      removeTransactionRecord(id);
       renderLedgerAndDashboard();
     } else if (action === "edit") {
       const tx = transactions.find((t) => t.id === id);
       if (!tx) return;
       if (el.editId) el.editId.value = tx.id;
-      if (el.fieldProduct) el.fieldProduct.value = tx.product;
-      if (el.fieldBill) el.fieldBill.value = tx.bill;
-      if (el.fieldReceived) el.fieldReceived.value = tx.received;
-      recalculateChangeAndValidate(true);
+      if (el.fieldProduct) el.fieldProduct.value = tx.product ?? "";
+      if (el.fieldBill) el.fieldBill.value = tx.bill ?? "";
+      if (el.fieldReceived) el.fieldReceived.value = tx.received ?? "";
+      recalculateChange();
     }
   });
 
   el.searchInput?.addEventListener("input", renderLedgerAndDashboard);
   el.dateFilter?.addEventListener("change", renderLedgerAndDashboard);
-  el.todayBtn?.addEventListener("click", () => { if (el.dateFilter) el.dateFilter.value = getTodayISO(); renderLedgerAndDashboard(); });
+  el.todayBtn?.addEventListener("click", () => {
+    if (el.dateFilter) el.dateFilter.value = getTodayISO();
+    renderLedgerAndDashboard();
+  });
   el.exportExcelBtn?.addEventListener("click", exportToExcel);
   el.themeToggle?.addEventListener("click", () => {
     const dark = document.body.classList.toggle("dark-mode");
@@ -1054,14 +1448,29 @@ function bindEvents() {
   });
   el.clearAllBtn?.addEventListener("click", () => el.confirmModal?.classList.remove("hidden"));
   el.cancelClearBtn?.addEventListener("click", () => el.confirmModal?.classList.add("hidden"));
-  el.confirmClearBtn?.addEventListener("click", () => {
+  el.confirmClearBtn?.addEventListener("click", async () => {
     el.confirmModal?.classList.add("hidden");
     transactions = [];
+    await clearHistoryDB();
+    sendSheetMutation({ action: "clearAll" });
     renderLedgerAndDashboard();
   });
 }
 
-startClock();
-if (el.dateFilter) el.dateFilter.value = getTodayISO();
-bindEvents();
-renderLedgerAndDashboard();
+async function init() {
+  startClock();
+  if (el.dateFilter) el.dateFilter.value = getTodayISO();
+  bindEvents();
+  const saved = await loadHistoryFromDB();
+  if (saved.length) {
+    transactions = saved;
+    renderLedgerAndDashboard();
+  }
+  if (appsScriptUrl) {
+    await fetchFromGoogleSheet();
+  } else {
+    renderLedgerAndDashboard();
+  }
+}
+
+init();
