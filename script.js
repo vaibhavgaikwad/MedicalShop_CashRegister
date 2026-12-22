@@ -1,5 +1,7 @@
 (() => {
+  const APP_VERSION = "1.4.0";
   const STORAGE_KEY = "medical_shop_entries_v1";
+  const VERSION_LOG_KEY = "medical_shop_version_history_v1";
   const THEME_KEY = "medical_shop_theme";
   const APPS_SCRIPT_URL = (window.APP_CONFIG && window.APP_CONFIG.APPS_SCRIPT_URL) || "";
 
@@ -49,7 +51,7 @@
   let mediaStream = null;
   let meterRAF = null;
 
-  // Initialize Date Filter to Today (YYYY-MM-DD)
+  // Date & Time Helpers
   function getTodayISO() {
     const now = new Date();
     const y = now.getFullYear();
@@ -74,17 +76,60 @@
 
   dateFilter.value = getTodayISO();
 
+  // Version Tracking Helpers (non-destructive to cash-register entries)
+  function recordVersionCheckpoint(reason = "boot") {
+    try {
+      const history = JSON.parse(localStorage.getItem(VERSION_LOG_KEY)) || [];
+      const last = history[0];
+      if (!last || last.version !== APP_VERSION) {
+        history.unshift({
+          version: APP_VERSION,
+          reason,
+          timestamp: new Date().toISOString(),
+          entryCount: entries.length
+        });
+        localStorage.setItem(VERSION_LOG_KEY, JSON.stringify(history.slice(0, 20)));
+      }
+    } catch {
+      // Ignore storage quota issues
+    }
+  }
+
+  function renderVersionBadge() {
+    const existing = document.getElementById("appVersionBadge");
+    if (existing) {
+      existing.textContent = `v${APP_VERSION}`;
+      return;
+    }
+    const headerTitle = document.querySelector(".header-title");
+    if (headerTitle) {
+      const badge = document.createElement("span");
+      badge.id = "appVersionBadge";
+      badge.className = "sync-badge offline";
+      badge.textContent = `v${APP_VERSION}`;
+      badge.title = `MedicalShop_CashRegister v${APP_VERSION}`;
+      headerTitle.appendChild(badge);
+    }
+  }
+
+  window.MedicalShopVersion = {
+    version: APP_VERSION,
+    history: () => JSON.parse(localStorage.getItem(VERSION_LOG_KEY) || "[]")
+  };
+
   // Theme Initialization
   if (localStorage.getItem(THEME_KEY) === "dark") {
     document.body.classList.add("dark-mode");
-    themeToggleBtn.textContent = "☀️";
+    if (themeToggleBtn) themeToggleBtn.textContent = "☀️";
   }
 
-  themeToggleBtn.addEventListener("click", () => {
-    const isDark = document.body.classList.toggle("dark-mode");
-    themeToggleBtn.textContent = isDark ? "☀️" : "🌙";
-    localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
-  });
+  if (themeToggleBtn) {
+    themeToggleBtn.addEventListener("click", () => {
+      const isDark = document.body.classList.toggle("dark-mode");
+      themeToggleBtn.textContent = isDark ? "☀️" : "🌙";
+      localStorage.setItem(THEME_KEY, isDark ? "dark" : "light");
+    });
+  }
 
   // Multilingual Spoken Number Parser (English, Hinglish, Marathi Devanagari)
   const WORD_NUM_MAP = {
@@ -115,17 +160,14 @@
 
   function normalizeSpokenNumbers(text) {
     let out = text.toLowerCase();
-    // Common Devanagari phrases
     out = out.replace(/वन\s+हंड्रेड/g, "100");
     out = out.replace(/टू\s+हंड्रेड/g, "200");
     out = out.replace(/फाईव्ह\s+हंड्रेड|फाइव्ह\s+हंड्रेड/g, "500");
     out = out.replace(/एक\s+शे|एक\s+शंभर/g, "100");
 
-    // Devanagari digits to Arabic digits
     const devDigits = "०१२३४५६७८९";
     out = out.replace(/[०-९]/g, (d) => devDigits.indexOf(d));
 
-    // Replace known spoken words
     Object.keys(WORD_NUM_MAP)
       .sort((a, b) => b.length - a.length)
       .forEach((word) => {
@@ -136,27 +178,21 @@
     return out;
   }
 
-  // Parse Entry Text -> { product, billAmount, receivedAmount, change }
   function parseEntryText(rawText) {
     const normalized = normalizeSpokenNumbers(rawText.trim());
     const numbers = normalized.match(/\d+(?:\.\d+)?/g);
-
-    if (!numbers || numbers.length === 0) {
-      return null;
-    }
+    if (!numbers || numbers.length === 0) return null;
 
     const billAmount = parseFloat(numbers[0]) || 0;
     const receivedAmount = numbers.length >= 2 ? parseFloat(numbers[1]) || 0 : billAmount;
     const change = receivedAmount > billAmount ? +(receivedAmount - billAmount).toFixed(2) : 0;
 
-    // Extract product name by stripping numbers and common keywords
     let product = rawText
       .replace(/received|rec|given|paid|change|rs|rupees|रुपये|मिळाले|दिले|दिये|मिले/gi, "")
       .replace(/[०-९\d.,]+/g, "")
       .trim();
 
     if (!product) product = "General Item";
-
     return { product, billAmount, receivedAmount, change };
   }
 
@@ -175,6 +211,7 @@
 
   // Google Sheets Sync Helpers
   function setSyncBadge(state, label) {
+    if (!syncStatus) return;
     syncStatus.className = `sync-badge ${state}`;
     syncStatus.textContent = label;
   }
@@ -190,7 +227,7 @@
         method: "POST",
         mode: "no-cors",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ action, ...payload })
+        body: JSON.stringify({ action, version: APP_VERSION, ...payload })
       });
       setSyncBadge("online", "Synced");
     } catch (err) {
@@ -252,13 +289,15 @@
     syncToSheetAsync("add", { entry: newEntry });
   }
 
-  addEntryBtn.addEventListener("click", () => handleAddEntry());
-  entryInput.addEventListener("keydown", (e) => {
-    if (e.key === "Enter" && !e.shiftKey) {
-      e.preventDefault();
-      handleAddEntry();
-    }
-  });
+  if (addEntryBtn) addEntryBtn.addEventListener("click", () => handleAddEntry());
+  if (entryInput) {
+    entryInput.addEventListener("keydown", (e) => {
+      if (e.key === "Enter" && !e.shiftKey) {
+        e.preventDefault();
+        handleAddEntry();
+      }
+    });
+  }
 
   // Render Table & Totals
   function renderTable() {
@@ -392,11 +431,16 @@
 
   // Backup / Restore JSON
   backupJsonBtn.addEventListener("click", () => {
-    const blob = new Blob([JSON.stringify(entries, null, 2)], { type: "application/json" });
+    const payload = {
+      version: APP_VERSION,
+      exportedAt: new Date().toISOString(),
+      entries
+    };
+    const blob = new Blob([JSON.stringify(payload, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `MedicalShop_Backup_${formatDisplayDate(getTodayISO())}.json`;
+    a.download = `MedicalShop_v${APP_VERSION}_${formatDisplayDate(getTodayISO())}.json`;
     a.click();
     URL.revokeObjectURL(url);
   });
@@ -408,11 +452,18 @@
     reader.onload = () => {
       try {
         const parsed = JSON.parse(reader.result);
-        if (Array.isArray(parsed)) {
-          entries = parsed;
+        const restored = Array.isArray(parsed)
+          ? parsed
+          : Array.isArray(parsed && parsed.entries)
+            ? parsed.entries
+            : null;
+        if (restored) {
+          entries = restored;
           saveLocalEntries();
           renderTable();
-          alert(`Restored ${parsed.length} entries.`);
+          alert(`Restored ${restored.length} entries.`);
+        } else {
+          alert("Unrecognized JSON backup structure.");
         }
       } catch {
         alert("Invalid JSON backup file.");
@@ -502,10 +553,7 @@
     };
 
     rec.onerror = (event) => {
-      if (event.error === "no-speech") {
-        // Ignore no-speech stops so recording stays active
-        return;
-      }
+      if (event.error === "no-speech") return;
       voiceStatus.textContent = `Mic error: ${event.error}`;
     };
 
@@ -514,7 +562,6 @@
         try {
           rec.start();
         } catch {
-          // Retry briefly if already starting
           setTimeout(() => {
             if (isRecording && !manualStop) {
               try { rec.start(); } catch {}
@@ -556,5 +603,7 @@
   });
 
   // Initial Render
+  renderVersionBadge();
+  recordVersionCheckpoint("init");
   renderTable();
 })();
